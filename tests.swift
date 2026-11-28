@@ -634,6 +634,144 @@ struct ClipKeepTests {
         checkEqual("html cap: default limit is 256 KB",
                    cappedHTMLData(bigPage).count, 262_144)
 
+        // Search haystack (perf audit F3) — the four matched
+        // fields (text, ocrText, sourceApp, filePath), in
+        // order, each lowercased once, nil read as "". Kept
+        // per-field, never joined: the match test is per
+        // field, and a joined string could match a query
+        // across a field boundary.
+        checkEqual("haystack: fields lowercased in order",
+                   makeSearchHaystack(text: "Hello World", ocrText: "OCR Text",
+                                      sourceApp: "Safari", filePath: "/Tmp/File.PNG"),
+                   ["hello world", "ocr text", "safari", "/tmp/file.png"])
+        checkEqual("haystack: nil fields read as empty",
+                   makeSearchHaystack(text: nil, ocrText: nil, sourceApp: nil, filePath: nil),
+                   ["", "", "", ""])
+        checkEqual("haystack: a partial item keeps its slots",
+                   makeSearchHaystack(text: "Only Text", ocrText: nil, sourceApp: nil, filePath: nil),
+                   ["only text", "", "", ""])
+
+        // The match predicate over the cached form.
+        let hs = makeSearchHaystack(text: "Hello World", ocrText: "Inner Text",
+                                    sourceApp: "Safari", filePath: "/tmp/pic.png")
+        check("search: matches the text field", searchHaystackMatches(hs, query: "hello"))
+        check("search: matches the OCR field", searchHaystackMatches(hs, query: "inner"))
+        check("search: matches the source app", searchHaystackMatches(hs, query: "safa"))
+        check("search: matches the file path", searchHaystackMatches(hs, query: "pic.png"))
+        check("search: no field, no match", !searchHaystackMatches(hs, query: "finder"))
+        // "worldinner" spans the text/OCR boundary — the
+        // per-field test must NOT find it.
+        check("search: never matches across fields", !searchHaystackMatches(hs, query: "worldinner"))
+
+        // Equivalence: the cached predicate answers exactly
+        // what the original per-field expression answered,
+        // query by query, on one mixed clip.
+        var probe = ClipItem(id: "hs-probe", kind: "text", text: "Hello World", imageFile: nil,
+                             createdAt: 1, pinned: false, filePath: "/Tmp/Pic.PNG",
+                             sourceApp: "Safari", sourceBundleID: nil,
+                             ocrText: "Inner Text", board: nil, contentHash: nil)
+        probe.refreshSearchHaystack()
+        for q in ["hello", "inner", "safa", "pic.png", "worldinner", "absent"] {
+            let fields: [String?] = [probe.text, probe.ocrText, probe.sourceApp, probe.filePath]
+            let original = fields.contains { ($0 ?? "").lowercased().contains(q) }
+            check("search: cached == original for query '\(q)'",
+                  searchHaystackMatches(probe.searchHaystack ?? [], query: q) == original)
+        }
+
+        // On the clip: a fresh clip has no cache; refresh
+        // builds it; an OCR landing becomes searchable; an
+        // edit drops the old text and picks up the new.
+        var cacheItem = ClipItem(id: "hs1", kind: "text", text: "Mixed CASE", imageFile: nil,
+                                 createdAt: 1, pinned: false, filePath: nil,
+                                 sourceApp: "Notes", sourceBundleID: nil,
+                                 ocrText: nil, board: nil, contentHash: nil)
+        check("haystack: a fresh clip has none cached", cacheItem.searchHaystack == nil)
+        cacheItem.refreshSearchHaystack()
+        checkEqual("haystack: refresh builds from the item's fields",
+                   cacheItem.searchHaystack, ["mixed case", "", "notes", ""])
+        cacheItem.ocrText = "Landed OCR"
+        cacheItem.refreshSearchHaystack()
+        check("haystack: an OCR landing is searchable after refresh",
+              searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "landed"))
+        cacheItem.text = "Fresh Words"
+        cacheItem.refreshSearchHaystack()
+        check("haystack: an edit drops the old text",
+              !searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "mixed"))
+        check("haystack: an edit picks up the new text",
+              searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "fresh"))
+        // The cache is derived, never persisted: it is not
+        // in the encoded form, a decoded clip starts with
+        // none (load/insert rebuild it), and every persisted
+        // field survives beside it.
+        let cacheJSON = String(data: try! JSONEncoder().encode(cacheItem), encoding: .utf8)!
+        check("haystack: not written to the history file", !cacheJSON.contains("searchHaystack"))
+        let cacheBack = try! JSONDecoder().decode(ClipItem.self, from: Data(cacheJSON.utf8))
+        check("haystack: a decoded clip has none cached", cacheBack.searchHaystack == nil)
+        check("haystack: persisted fields survive beside the cache",
+              cacheBack.text == "Fresh Words" && cacheBack.sourceApp == "Notes"
+                  && cacheBack.ocrText == "Landed OCR")
+
+        // Through the store: an inserted clip carries its
+        // haystack, so the first search never derives it.
+        store.insert(textItem("hs-store", "Unique Haystack Probe"))
+        checkEqual("haystack: insert caches it on the clip",
+                   store.items.first { $0.id == "hs-store" }?.searchHaystack,
+                   ["unique haystack probe", "", "", ""])
+
+        // Pill counts in one pass (perf audit F3) — a mixed
+        // fixture, hand-counted from countForType's branches:
+        // the link is a text clip whose whole text is one
+        // URL, so it counts as link, not text; a URL inside
+        // prose stays text.
+        func countClip(_ id: String, _ kind: String, _ text: String?) -> ClipItem {
+            ClipItem(id: id, kind: kind, text: text, imageFile: nil, createdAt: 1,
+                     pinned: false, filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        let countFixture = [
+            countClip("c1", "text", "plain words"),
+            countClip("c2", "text", "https://example.com/page"),
+            countClip("c3", "text", "see https://example.com"),
+            countClip("c4", "image", nil),
+            countClip("c5", "image", nil),
+            countClip("c6", "file", nil),
+            countClip("c7", "color", "#FF8000"),
+            countClip("c8", "color", "#00FF00"),
+        ]
+        checkEqual("counts: one pass matches the hand count",
+                   pillTypeCounts(for: countFixture),
+                   ["all": 8, "text": 2, "link": 1, "image": 2, "file": 1, "color": 2])
+        checkEqual("counts: an empty history is all zeroes",
+                   pillTypeCounts(for: []),
+                   ["all": 0, "text": 0, "link": 0, "image": 0, "file": 0, "color": 0])
+
+        // Popup contents (perf audit F3) — the names lists
+        // are the menus' variable content and therefore the
+        // rebuild signal: the board list is the saved boards
+        // in order, then boards clips are filed under that
+        // aren't saved, in first-appearance order; the app
+        // list is the distinct source apps, sorted.
+        checkEqual("boards popup: saved order, then unsaved in appearance order",
+                   boardPopupNames(boards: ["Work", "Home"],
+                                   itemBoards: ["Home", "Trips", nil, "Work", "Trips", "Later"]),
+                   ["Work", "Home", "Trips", "Later"])
+        checkEqual("boards popup: no boards anywhere is empty",
+                   boardPopupNames(boards: [], itemBoards: [nil, nil]), [])
+        checkEqual("boards popup: unsaved only, duplicates collapse",
+                   boardPopupNames(boards: [], itemBoards: ["A", "A", "B"]),
+                   ["A", "B"])
+        checkEqual("apps popup: distinct source apps, sorted",
+                   appPopupNames(sourceApps: ["Safari", nil, "Finder", "Safari", "Notes"]),
+                   ["Finder", "Notes", "Safari"])
+        checkEqual("apps popup: no sources is empty",
+                   appPopupNames(sourceApps: [nil, nil]), [])
+        check("boards popup: a renamed board changes the signature",
+              boardPopupNames(boards: ["Work"], itemBoards: [])
+                  != boardPopupNames(boards: ["Jobs"], itemBoards: []))
+        check("apps popup: a first clip from a new app changes the signature",
+              appPopupNames(sourceApps: ["Safari"])
+                  != appPopupNames(sourceApps: ["Safari", "Mail"]))
+
         // Bytes whose standard base64 spelling uses +, / and =.
         let tricky = Data([0xfb, 0xff, 0xfe, 0x00, 0x01])
         let encodedB64 = base64URLEncode(tricky)
