@@ -878,6 +878,90 @@ struct ClipKeepTests {
         check("thumb loads: finish clears the flight", !loads.isInFlight("a.png"))
         check("thumb loads: a finished file can decode again", loads.begin("a.png"))
 
+        // Pull-page merge index (perf audit F9): one id
+        // index per pull page replaces a linear scan per
+        // record. Positions stay exact across in-place
+        // replacements and noted appends; a removal marks
+        // the index stale and the next lookup rebuilds it
+        // from the live array — so a tombstone later in a
+        // page still finds a clip appended earlier in it.
+        var f9Index = PullPageIndex()
+        let f9Items = [localClip(id: "m-a"), localClip(id: "m-b"), localClip(id: "m-c")]
+        checkEqual("merge index: finds the first clip",
+                   f9Index.index(of: "m-a", in: f9Items), 0)
+        checkEqual("merge index: finds the middle clip",
+                   f9Index.index(of: "m-b", in: f9Items), 1)
+        check("merge index: an unknown id misses",
+              f9Index.index(of: "m-x", in: f9Items) == nil)
+        var f9Grown = f9Items
+        f9Grown.append(localClip(id: "m-d"))
+        f9Index.noteAppended(id: "m-d", at: f9Grown.count - 1)
+        checkEqual("merge index: an appended clip is findable",
+                   f9Index.index(of: "m-d", in: f9Grown), 3)
+        checkEqual("merge index: earlier positions survive an append",
+                   f9Index.index(of: "m-a", in: f9Grown), 0)
+        var f9Shrunk = f9Grown
+        f9Shrunk.remove(at: 0)
+        f9Index.noteRemoval()
+        checkEqual("merge index: positions rebuild after a removal",
+                   f9Index.index(of: "m-b", in: f9Shrunk), 0)
+        check("merge index: the removed clip misses after the rebuild",
+              f9Index.index(of: "m-a", in: f9Shrunk) == nil)
+        checkEqual("merge index: the appended clip keeps its shifted position",
+                   f9Index.index(of: "m-d", in: f9Shrunk), 2)
+        var f9SamePage = [localClip(id: "m-a")]
+        var f9SamePageIndex = PullPageIndex()
+        check("merge index: a brand-new id misses before its append",
+              f9SamePageIndex.index(of: "m-new", in: f9SamePage) == nil)
+        f9SamePage.append(localClip(id: "m-new"))
+        f9SamePageIndex.noteAppended(id: "m-new", at: f9SamePage.count - 1)
+        checkEqual("merge index: a tombstone later in the page finds the clip appended earlier in it",
+                   f9SamePageIndex.index(of: "m-new", in: f9SamePage), 1)
+        let f9Dupes = [localClip(id: "m-a"), localClip(id: "m-a"), localClip(id: "m-b")]
+        var f9DupeIndex = PullPageIndex()
+        checkEqual("merge index: duplicate ids resolve to the first, like firstIndex",
+                   f9DupeIndex.index(of: "m-a", in: f9Dupes), 0)
+        var f9StaleItems = [localClip(id: "m-a"), localClip(id: "m-b")]
+        var f9StaleIndex = PullPageIndex()
+        _ = f9StaleIndex.index(of: "m-a", in: f9StaleItems)
+        f9StaleItems.remove(at: 0)
+        f9StaleIndex.noteRemoval()
+        f9StaleItems.append(localClip(id: "m-c"))
+        f9StaleIndex.noteAppended(id: "m-c", at: f9StaleItems.count - 1)
+        checkEqual("merge index: an append made while stale is found by the rebuild",
+                   f9StaleIndex.index(of: "m-c", in: f9StaleItems), 1)
+        checkEqual("merge index: the survivor's shifted position is right after the rebuild",
+                   f9StaleIndex.index(of: "m-b", in: f9StaleItems), 0)
+
+        // Outbox drain (perf audit F9): a push batch drains
+        // every id the server answered for — applied or
+        // conflict-adopted alike — in one pass; unanswered
+        // ids stay filed for the next trigger, in order.
+        checkEqual("drain: answered ids leave, the rest keep their order",
+                   syncOutboxAfterResults(["a", "b", "c", "d"], answeredIDs: ["b", "d"]),
+                   ["a", "c"])
+        checkEqual("drain: no answers is the identity",
+                   syncOutboxAfterResults(["a", "b"], answeredIDs: []), ["a", "b"])
+        checkEqual("drain: an answered id that was never filed is a no-op",
+                   syncOutboxAfterResults(["a"], answeredIDs: ["zzz"]), ["a"])
+        checkEqual("drain: every answer drains the outbox",
+                   syncOutboxAfterResults(["a", "b"], answeredIDs: ["a", "b"]), [])
+        checkEqual("drain: a duplicated filed id drains completely, like removeAll",
+                   syncOutboxAfterResults(["a", "a", "b"], answeredIDs: ["a"]), ["b"])
+
+        // Cycle refresh coalescing (perf audit F9): a cycle
+        // rebuilds the feed at most once, at its end, and
+        // only when it actually changed something.
+        var f9Refresh = SyncCycleRefresh()
+        check("cycle refresh: nothing noted, nothing pending", !f9Refresh.takePending())
+        f9Refresh.noteChange()
+        f9Refresh.noteChange()
+        f9Refresh.noteChange()
+        check("cycle refresh: many changes in one cycle flush once", f9Refresh.takePending())
+        check("cycle refresh: the flush consumes the pending flag", !f9Refresh.takePending())
+        f9Refresh.noteChange()
+        check("cycle refresh: a later cycle can pend again", f9Refresh.takePending())
+
         // Theme legibility (Nov 18, 2026) — every theme's
         // footer icon tint, accent and on-accent must stay
         // readable against the surfaces they sit on (WCAG

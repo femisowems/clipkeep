@@ -2481,6 +2481,88 @@ func syncShouldEnqueue(for acct: SyncAccountState) -> Bool {
     !acct.subject.isEmpty
 }
 
+/// An id → position index over the store's items, built
+/// once per pull page (perf audit F9): the merge used to
+/// run a linear firstIndex scan per incoming record —
+/// O(page × history). Positions are exact while the page
+/// only replaces in place and appends (an append's
+/// position never moves, and the merge notes each one);
+/// a removal shifts everything after it, so a removal
+/// marks the index stale and the next lookup rebuilds it
+/// from the live array. A lookup therefore always answers
+/// against the array as it stands at that moment —
+/// including for a clip appended earlier in the same page,
+/// which a tombstone later in that page must still find.
+/// Duplicate ids (which the store should never hold)
+/// resolve to the first position, exactly like firstIndex.
+struct PullPageIndex {
+    private var byID: [String: Int] = [:]
+    private var stale = true
+
+    /// The position of the clip with this id in `items`,
+    /// or nil. Rebuilds from `items` first when a removal
+    /// has invalidated the recorded positions.
+    mutating func index(of id: String, in items: [ClipItem]) -> Int? {
+        if stale {
+            byID = [:]
+            for (position, item) in items.enumerated() where byID[item.id] == nil {
+                byID[item.id] = position
+            }
+            stale = false
+        }
+        return byID[id]
+    }
+
+    /// Note a clip appended at `position`. Ignored while
+    /// stale — the rebuild on the next lookup sees the
+    /// appended clip in the array anyway — and never
+    /// overwrites an existing entry, so first-occurrence
+    /// semantics survive.
+    mutating func noteAppended(id: String, at position: Int) {
+        guard !stale, byID[id] == nil else { return }
+        byID[id] = position
+    }
+
+    /// A clip left the list: positions after it shifted,
+    /// so the recorded ones are no longer trustworthy.
+    mutating func noteRemoval() { stale = true }
+}
+
+/// The outbox after a push batch's results land (perf
+/// audit F9): every id the server answered for drains —
+/// applied, or not applied with its stored version
+/// adopted; the drain was never conditional on the
+/// outcome — and ids it never mentioned stay filed for
+/// the next trigger. One filter pass over the outbox for
+/// the whole batch, replacing a removeAll per result;
+/// the survivors keep their order, and a filed id drains
+/// completely, exactly as removeAll drained it.
+func syncOutboxAfterResults(_ outbox: [String], answeredIDs: Set<String>) -> [String] {
+    guard !answeredIDs.isEmpty else { return outbox }
+    return outbox.filter { !answeredIDs.contains($0) }
+}
+
+/// Coalesces one sync cycle's feed refreshes into a
+/// single rebuild (perf audit F9): the cycle's mutation
+/// points note changes as they happen — per changed pull
+/// page, per push batch that adopts a server version —
+/// and the cycle's end takes the pending flag, rebuilding
+/// exactly once when anything was noted and not at all
+/// when the cycle changed nothing.
+struct SyncCycleRefresh {
+    private(set) var pending = false
+
+    mutating func noteChange() { pending = true }
+
+    /// The pending flag, consumed: true exactly once per
+    /// stretch of noted changes.
+    @discardableResult
+    mutating func takePending() -> Bool {
+        defer { pending = false }
+        return pending
+    }
+}
+
 func syncContentType(forExt ext: String) -> String {
     switch ext.lowercased() {
     case "jpg", "jpeg": return "image/jpeg"
@@ -2535,6 +2617,15 @@ final class SyncEngine {
     // land there, the persist timer fires there).
     private var cachedAccount: SyncAccountState?
     private var persistWork: DispatchWorkItem?
+    // The running cycle's deferred feed refresh (perf
+    // audit F9): the pull merge and the push adoption note
+    // their changes here instead of rebuilding per page /
+    // per batch, and the cycle's end — finishCycle, or
+    // abortOrphanedCycle for a cycle whose account went
+    // away mid-flight — flushes exactly one rebuild. Only
+    // the cycle's own calls defer; user actions keep
+    // calling refreshList directly.
+    private var cycleRefresh = SyncCycleRefresh()
     // How long a state change may sit in memory before
     // it must reach disk. Bounded and small: a crash
     // inside the window loses at most this much
@@ -2652,10 +2743,36 @@ final class SyncEngine {
 
     // An orphaned cycle stops here: no outcome, no
     // persisted last-sync, nothing — its account is gone.
+    // Its feed changes are still real, though (pages it
+    // applied before the orphaning were saved), so the
+    // deferred refresh flushes like any cycle end — and
+    // flushing here is what guarantees the deferral can
+    // never be left stuck on for the next cycle.
     private func abortOrphanedCycle() {
         running = false
         followUpNeeded = false
         state = .idle
+        flushCycleRefresh()
+    }
+
+    // A sync-cycle mutation that changes the feed (perf
+    // audit F9): note it and mark the feed dirty — F1's
+    // flag, so a panel opened mid-cycle rebuilds on its
+    // show path as it would for any dirty feed — instead
+    // of rebuilding now. The cycle's end flushes one
+    // rebuild for everything it noted.
+    private func noteCycleFeedChange() {
+        cycleRefresh.noteChange()
+        app?.feedDirty = true
+    }
+
+    // The cycle's single end-of-cycle rebuild: fires only
+    // when the cycle actually changed something. Routed
+    // through refreshList, so F1 still decides what a
+    // hidden panel does (nothing — the dirty flag set at
+    // note time carries the change to the next open).
+    private func flushCycleRefresh() {
+        if cycleRefresh.takePending() { app?.refreshList() }
     }
 
     // MARK: Triggers
@@ -2739,6 +2856,11 @@ final class SyncEngine {
         if cycleIsCurrent { persistCachedAccount() }
         running = false
         state = outcome
+        // One rebuild for the whole cycle (perf audit F9),
+        // flushed before any follow-up cycle starts so the
+        // panel shows this cycle's end state and the next
+        // cycle defers its own changes afresh.
+        flushCycleRefresh()
         if followUpNeeded {
             followUpNeeded = false
             if outcome == .idle || outcome == .offline { syncNow() }
@@ -2774,19 +2896,24 @@ final class SyncEngine {
 
     // Apply one pull page in rev order, then — and only
     // then — advance the watermark to the page's end.
+    // Record lookups go through a per-page id index (perf
+    // audit F9) instead of a linear scan per record; the
+    // merge's decisions and mutations are unchanged.
     private func applyPullPage(_ page: SyncPullResponse, subject: String) {
         guard cycleIsCurrent else { abortOrphanedCycle(); return }
         guard let app else { return }
         var acct = workingAccount(for: subject)
         var changed = false
         var insertedAny = false
+        var pageIndex = PullPageIndex()
         for record in page.items {
             if record.deleted {
                 // Already the server's state: acknowledge it
                 // locally so the push sweep never re-sends it.
                 acct.ackedTombstones[record.id] = record.updatedAt
-                if app.store.items.contains(where: { $0.id == record.id }) {
+                if pageIndex.index(of: record.id, in: app.store.items) != nil {
                     app.store.applyRemoteDeletion(clipItem(from: record))
+                    pageIndex.noteRemoval()
                     changed = true
                 } else if let stone = app.store.tombstones.first(where: { $0.id == record.id }),
                           record.updatedAt > stone.effectiveUpdatedAt {
@@ -2803,11 +2930,12 @@ final class SyncEngine {
                 }
                 app.store.tombstones.removeAll { $0.id == record.id }
                 app.store.items.append(clipItem(from: record))
+                pageIndex.noteAppended(id: record.id, at: app.store.items.count - 1)
                 changed = true
                 insertedAny = true
                 continue
             }
-            if let idx = app.store.items.firstIndex(where: { $0.id == record.id }) {
+            if let idx = pageIndex.index(of: record.id, in: app.store.items) {
                 let local = app.store.items[idx]
                 if syncAccepts(incomingUpdatedAt: record.updatedAt, incomingDevice: record.origin.deviceId,
                                localUpdatedAt: local.effectiveUpdatedAt, localDevice: local.originDevice ?? "") {
@@ -2829,6 +2957,7 @@ final class SyncEngine {
                 }
             } else {
                 app.store.items.append(clipItem(from: record))
+                pageIndex.noteAppended(id: record.id, at: app.store.items.count - 1)
                 changed = true
                 insertedAny = true
             }
@@ -2847,7 +2976,7 @@ final class SyncEngine {
         saveStoredAccount(acct)
         if changed {
             app.store.save()
-            app.refreshList()
+            noteCycleFeedChange()
         }
     }
 
@@ -2958,8 +3087,9 @@ final class SyncEngine {
             }
             var acct = self.workingAccount(for: subject)
             var adopted = false
+            var answeredIDs = Set<String>()
             for result in response.results {
-                acct.outbox.removeAll { $0 == result.id }
+                answeredIDs.insert(result.id)
                 if let stone = app.store.tombstones.first(where: { $0.id == result.id }) {
                     acct.ackedTombstones[result.id] = stone.effectiveUpdatedAt
                 }
@@ -2973,10 +3103,15 @@ final class SyncEngine {
                     adopted = true
                 }
             }
+            // One drain pass for the whole batch (perf
+            // audit F9): every answered id leaves the
+            // outbox, exactly the set the per-result
+            // removeAll used to drain.
+            acct.outbox = syncOutboxAfterResults(acct.outbox, answeredIDs: answeredIDs)
             self.saveStoredAccount(acct)
             if adopted {
                 app.store.save()
-                app.refreshList()
+                self.noteCycleFeedChange()
             }
             if !acct.outbox.isEmpty, !response.results.isEmpty {
                 self.pushPhase(subject: subject)
