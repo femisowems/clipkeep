@@ -50,8 +50,44 @@ struct ClipItem: Codable {
     // that copied the file (v1 syncs file metadata only), so
     // there is no local path — but the card can still name it.
     var remoteFileName: String? = nil
+    // The cached search haystack (perf audit F3): the four
+    // fields a query matches against — text, ocrText,
+    // sourceApp, filePath — lowercased once when the clip's
+    // content last changed, instead of on every feed rebuild.
+    // Derived, never persisted: it is deliberately absent
+    // from CodingKeys below, so history files neither carry
+    // it nor can resurrect a stale one; a decoded clip starts
+    // with nil and the store rebuilds it on load. Kept as
+    // four separate strings (not one joined string) because
+    // the match test is per field — a joined string could
+    // match a query across a field boundary and change which
+    // clips a search returns.
+    var searchHaystack: [String]? = nil
+
+    // Every persisted field, listed so searchHaystack above
+    // stays out of the history file. Adding a stored property
+    // without adding it here is how a field becomes
+    // write-only-by-accident — check this list when the model
+    // grows.
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, imageFile, createdAt, pinned
+        case filePath, sourceApp, sourceBundleID, ocrText, board, contentHash
+        case linkTitle, linkImageFile, linkChecked
+        case updatedAt, originDevice, originPlatform
+        case remoteImageSHA256, remoteImageKey, remoteFileName
+    }
 
     var effectiveUpdatedAt: Double { updatedAt ?? createdAt }
+
+    // Recompute the cached search haystack from the fields
+    // it derives from. Called at every point those fields
+    // are written: store insert, history load, the sync
+    // wire mapping in, OCR arrival, and edit save — the
+    // only in-place writes to the four fields in the app.
+    mutating func refreshSearchHaystack() {
+        searchHaystack = makeSearchHaystack(text: text, ocrText: ocrText,
+                                            sourceApp: sourceApp, filePath: filePath)
+    }
 
     // A tombstone copy: the same clip, stamped with its deletion
     // time. Synced devices use tombstones to learn a clip is gone
@@ -192,6 +228,12 @@ final class ClipStore {
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let decoded = Self.decodeHistory(from: data)
         items = decoded.clips
+        // The search haystack is never persisted (it is not
+        // in ClipItem's CodingKeys), so decoded clips arrive
+        // without one — build it once here rather than on
+        // the first search. Tombstones are never searched
+        // and skip it.
+        for i in items.indices { items[i].refreshSearchHaystack() }
         tombstones = Self.purgedTombstones(decoded.tombstones, now: Date().timeIntervalSince1970)
     }
 
@@ -258,6 +300,9 @@ final class ClipStore {
         if item.updatedAt == nil { item.updatedAt = item.createdAt }
         if item.originDevice == nil { item.originDevice = deviceID }
         if item.originPlatform == nil { item.originPlatform = "mac" }
+        // The search haystack is born with the clip (perf
+        // audit F3), so no rebuild ever has to derive it.
+        item.refreshSearchHaystack()
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
@@ -1514,6 +1559,84 @@ func cappedHTMLData(_ data: Data, limit: Int = 262_144) -> Data {
     return Data(bytes[..<end])
 }
 
+/// The search haystack for one clip (perf audit F3,
+/// Nov 27, 2026): the four fields a query is matched
+/// against — text, ocrText, sourceApp, filePath — in that
+/// order, each lowercased, a missing field read as "".
+/// This is exactly the per-field preparation visibleItems
+/// used to redo for every clip on every rebuild; it now
+/// happens once, when a clip's content changes, and the
+/// result is cached on the clip (see ClipItem.searchHaystack).
+/// Four separate strings, never one joined string: the
+/// match test is per field, and a joined string could
+/// match a query spanning a field boundary.
+func makeSearchHaystack(text: String?, ocrText: String?, sourceApp: String?, filePath: String?) -> [String] {
+    [text, ocrText, sourceApp, filePath].map { ($0 ?? "").lowercased() }
+}
+
+/// Whether a cached haystack matches a query (perf audit
+/// F3): the query — already trimmed and lowercased by the
+/// caller — matches when any ONE field contains it. This
+/// is the identical test the uncached code ran field by
+/// field, so a cached clip and an uncached one answer
+/// every query the same way.
+func searchHaystackMatches(_ haystack: [String], query: String) -> Bool {
+    haystack.contains { $0.contains(query) }
+}
+
+/// The pill-badge counts for the whole history in ONE
+/// pass (perf audit F3): previously each of the six tabs
+/// ran its own full filter over the store — six passes,
+/// two of them re-deriving the link test per clip — on
+/// every rebuild. The buckets replicate countForType's
+/// branches exactly: "link" is the derived link test (a
+/// text clip whose whole text is one URL), "text" is the
+/// text clips that are not links, "all" is everything,
+/// and image/file/color are plain kind matches. Clips of
+/// any other kind fall in no bucket but "all", exactly as
+/// before — the tab list has no other kinds.
+func pillTypeCounts(for items: [ClipItem]) -> [String: Int] {
+    var counts: [String: Int] = ["all": items.count, "text": 0, "link": 0,
+                                  "image": 0, "file": 0, "color": 0]
+    for item in items {
+        if clipIsLink(kind: item.kind, text: item.text) {
+            counts["link"]! += 1
+        } else if item.kind == "text" {
+            counts["text"]! += 1
+        } else if item.kind == "image" || item.kind == "file" || item.kind == "color" {
+            counts[item.kind]! += 1
+        }
+    }
+    return counts
+}
+
+/// The board popup's entries below its two fixed rows
+/// (perf audit F3): the saved boards in their saved
+/// order, then any board a clip is filed under that is
+/// not saved, in first-appearance order, duplicates
+/// collapsed. This list IS the menu's variable content,
+/// so refreshList rebuilds the menu only when the list
+/// differs from the last build — and a board rename,
+/// creation, deletion, or first filing under an unsaved
+/// board all change it.
+func boardPopupNames(boards: [String], itemBoards: [String?]) -> [String] {
+    var names = boards
+    for board in itemBoards {
+        if let board, !names.contains(board) { names.append(board) }
+    }
+    return names
+}
+
+/// The app popup's entries below "All apps" (perf audit
+/// F3): the distinct source apps across the history,
+/// sorted. Like the board list, this is the menu's whole
+/// variable content and therefore its change signal — a
+/// first clip from a new app changes it; any other edit
+/// to a clip does not.
+func appPopupNames(sourceApps: [String?]) -> [String] {
+    Set(sourceApps.compactMap { $0 }).sorted()
+}
+
 // Tokens in ONE generic-password item, marked
 // ThisDeviceOnly: they must not roam via iCloud Keychain or
 // migrate to another Mac (RESEARCH-NOTES §4). Reads are
@@ -2241,6 +2364,13 @@ func clipItem(from record: SyncClipRecord) -> ClipItem {
     item.remoteImageSHA256 = record.image?.sha256
     item.remoteImageKey = record.image?.file
     item.remoteFileName = record.file?.name
+    // A pulled clip is born with its search haystack (perf
+    // audit F3): every path that lands one in the store —
+    // the appends and the whole-item replacements in the
+    // pull merge and the push adoption — comes through
+    // here, so a remote version can never be searched by
+    // its predecessor's text.
+    item.refreshSearchHaystack()
     return item
 }
 
@@ -3042,6 +3172,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var pillTabs: PillTabsView!
     var boardPopup: NSPopUpButton!
     var appPopup: NSPopUpButton!
+    // The filter popups' contents as last built (perf audit
+    // F3): refreshList rebuilds a popup only when its names
+    // list differs from these, instead of on every refresh.
+    var lastBoardPopupNames: [String]?
+    var lastAppPopupNames: [String]?
     var recencyPopup: NSPopUpButton!
     var sortPopup: NSPopUpButton!
     var sortShell: ToolbarShell!
@@ -3494,6 +3629,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             guard let self, let text,
                   let idx = self.store.items.firstIndex(where: { $0.id == id }) else { return }
             self.store.items[idx].ocrText = text
+            // The recognized text is searchable from this
+            // moment (perf audit F3): rebuild the clip's
+            // cached haystack around it.
+            self.store.items[idx].refreshSearchHaystack()
             // OCR arrival is a mutation like any
             // other: stamp it, so sync's
             // last-writer-wins ordering sees it.
@@ -4558,6 +4697,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard newText != store.items[idx].text else { previewWindow?.orderOut(nil); return }
         let wasLink = isLinkItem(store.items[idx])
         store.items[idx].text = newText
+        // The edit replaces what search matches (perf audit
+        // F3): rebuild the haystack so the clip stops
+        // matching its old text and starts matching the new.
+        store.items[idx].refreshSearchHaystack()
         store.touch(id: id)
         if wasLink {
             // The URL may have changed — drop the fetched preview
@@ -6488,6 +6631,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func rebuildBoardPopup() {
         guard boardPopup != nil else { return }
+        // Perf audit F3: rebuild only when the contents —
+        // boardPopupNames' list — changed since the last
+        // build; the old code destroyed and rebuilt the
+        // menu on every refresh. Skipping is safe for the
+        // selection: the selection IS the filter (boardFilter
+        // reads this popup), so an untouched menu keeps the
+        // filter exactly as the user left it, and any change
+        // that could strand the selection — a board renamed,
+        // deleted, or first filed under — changes the list
+        // and rebuilds. On the rebuilds that do happen, the
+        // active filter is re-selected below, as before.
+        let names = boardPopupNames(boards: store.boards, itemBoards: store.items.map { $0.board })
+        guard names != lastBoardPopupNames else { return }
+        lastBoardPopupNames = names
         let current = boardFilter
         boardPopup.removeAllItems()
         let allItem = NSMenuItem(title: "All boards", action: nil, keyEquivalent: "")
@@ -6496,10 +6653,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let pinnedItem = NSMenuItem(title: "Pinned", action: nil, keyEquivalent: "")
         pinnedItem.representedObject = "__pinned"
         boardPopup.menu?.addItem(pinnedItem)
-        var names = store.boards
-        for item in store.items {
-            if let b = item.board, !names.contains(b) { names.append(b) }
-        }
         for name in names {
             let menuItem = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             menuItem.representedObject = name
@@ -6514,12 +6667,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func rebuildAppPopup() {
         guard appPopup != nil else { return }
+        // Perf audit F3: same change-only rule as the board
+        // popup — the change signal is the SET of source
+        // apps (appPopupNames' sorted list), so a first clip
+        // from a new app rebuilds on the next refresh, while
+        // edits that leave the set alone never touch the
+        // menu. Selection handling mirrors rebuildBoardPopup.
+        let apps = appPopupNames(sourceApps: store.items.map { $0.sourceApp })
+        guard apps != lastAppPopupNames else { return }
+        lastAppPopupNames = apps
         let current = appFilter
         appPopup.removeAllItems()
         let allItem = NSMenuItem(title: "All apps", action: nil, keyEquivalent: "")
         allItem.representedObject = nil as String?
         appPopup.menu?.addItem(allItem)
-        let apps = Set(store.items.compactMap { $0.sourceApp }).sorted()
         for name in apps {
             let mi = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             mi.representedObject = name
@@ -6554,8 +6715,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return (false, h * 60, l)
     }
 
-    // How many clips a type tab holds across the whole history
-    // (the pill badges; also the empty-state "in this tab" count).
+    // How many clips a type tab holds across the whole history.
+    // The pill badges get all six counts from pillTypeCounts'
+    // single pass (perf audit F3); this per-type form remains
+    // for the empty state's one "in this tab" count.
     func countForType(_ type: String) -> Int {
         switch type {
         case "link": return store.items.filter { isLinkItem($0) }.count
@@ -6583,8 +6746,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             if let app = appFilter, item.sourceApp != app { return false }
             if let cutoff = recencyCutoff, item.createdAt < cutoff { return false }
             if !q.isEmpty {
-                let haystacks = [item.text, item.ocrText, item.sourceApp, item.filePath]
-                if !haystacks.contains(where: { ($0 ?? "").lowercased().contains(q) }) { return false }
+                // The cached per-item haystack (perf audit
+                // F3): the same four fields the uncached code
+                // lowercased here on every rebuild, prepared
+                // once when the clip's content last changed.
+                // The ?? fallback derives it on the spot from
+                // the same fields — identical results either
+                // way; the cache only decides who pays for
+                // the lowercasing, and how often.
+                let haystack = item.searchHaystack
+                    ?? makeSearchHaystack(text: item.text, ocrText: item.ocrText,
+                                          sourceApp: item.sourceApp, filePath: item.filePath)
+                if !searchHaystackMatches(haystack, query: q) { return false }
             }
             return true
         }
@@ -6665,11 +6838,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if sortShell != nil {
             sortShell.isHidden = (pillTabs?.selectedType ?? "all") != "color"
         }
-        // Live counts on the pill badges.
+        // Live counts on the pill badges — one pass over
+        // the store for all six tabs (perf audit F3);
+        // countForType's per-tab passes survive only for
+        // the empty state's single "in this tab" count.
         if pillTabs != nil {
-            var counts: [String: Int] = [:]
-            for t in typeFilters { counts[t] = countForType(t) }
-            pillTabs.setCounts(counts)
+            pillTabs.setCounts(pillTypeCounts(for: store.items))
         }
 
         for view in listStack.arrangedSubviews { listStack.removeArrangedSubview(view); view.removeFromSuperview() }
