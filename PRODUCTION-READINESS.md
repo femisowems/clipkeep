@@ -60,11 +60,22 @@ plus the ROADMAP.
    the reserved headline): spot likely API keys/passwords/codes,
    optionally hide from the panel, auto-delete after first paste
    or 24h. Builds on v2.19.0's retention machinery.
-10. [ ] **Performance pass** — the Nov 25 approved plan
-    (~/workspace/perf-evening-2026-11-25/clipkeep-perf-fix-plan.md),
-    parked until v2.19.3 shipped; now unblocked. Headline: gate
-    refreshList on panel visibility so a copy anywhere on the
-    system stops rebuilding the whole feed.
+10. [x] **Performance pass** — DONE Nov 28, 2026. Full audit
+    (~/workspace/clipkeep-mac/PERFORMANCE-AUDIT-2026-11-27.md, 10
+    findings) found the Nov 25 plan had never been implemented;
+    the fix series then landed it all plus the sync-era findings,
+    each as branch → PR → develop on green CI (suite 167 → 262):
+    F1 visibility gate (PR #4), F6 sync bookkeeping (PR #5), F2
+    image pipeline off the main thread (PR #6), F4 label-only
+    timestamps + F8 256 KB link cap + timer tolerance (PR #7),
+    F3 search haystack / one-pass counts / popups on change
+    (PR #8), F5 byte-budgeted thumbnail cache + background decode
+    (PR #9), F9 pull-merge index / one-pass outbox drain / one
+    rebuild per sync cycle (PR #10). Remaining: F7 card reuse —
+    construction cost verified, scroll cost only suspected; needs
+    an Instruments before/after on Femi's Mac before building.
+    Two minor same-pattern leftovers noted in PR #10 (batch-prep
+    per-id drain, conflict-adoption linear lookup).
 11. [ ] **Signing & notarization** — DECISION OWED (Femi): the app is
     ad-hoc signed, so new users hit Gatekeeper's "Open Anyway".
     The fix is the paid Apple Developer enrolment + Developer ID +
