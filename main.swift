@@ -40,8 +40,54 @@ struct ClipItem: Codable {
     var updatedAt: Double? = nil      // last change; nil = createdAt
     var originDevice: String? = nil   // device that created the clip
     var originPlatform: String? = nil // "mac" for clips born here
+    // Added for the sync engine — optional for the same reason.
+    // A pulled image clip's bytes arrive lazily: until they do,
+    // these carry the cloud identity of the image (its SHA-256
+    // and object key) so the card can ask for them on display.
+    var remoteImageSHA256: String? = nil
+    var remoteImageKey: String? = nil
+    // A pulled file clip's name: the bytes stay on the device
+    // that copied the file (v1 syncs file metadata only), so
+    // there is no local path — but the card can still name it.
+    var remoteFileName: String? = nil
+    // The cached search haystack (perf audit F3): the four
+    // fields a query matches against — text, ocrText,
+    // sourceApp, filePath — lowercased once when the clip's
+    // content last changed, instead of on every feed rebuild.
+    // Derived, never persisted: it is deliberately absent
+    // from CodingKeys below, so history files neither carry
+    // it nor can resurrect a stale one; a decoded clip starts
+    // with nil and the store rebuilds it on load. Kept as
+    // four separate strings (not one joined string) because
+    // the match test is per field — a joined string could
+    // match a query across a field boundary and change which
+    // clips a search returns.
+    var searchHaystack: [String]? = nil
+
+    // Every persisted field, listed so searchHaystack above
+    // stays out of the history file. Adding a stored property
+    // without adding it here is how a field becomes
+    // write-only-by-accident — check this list when the model
+    // grows.
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, imageFile, createdAt, pinned
+        case filePath, sourceApp, sourceBundleID, ocrText, board, contentHash
+        case linkTitle, linkImageFile, linkChecked
+        case updatedAt, originDevice, originPlatform
+        case remoteImageSHA256, remoteImageKey, remoteFileName
+    }
 
     var effectiveUpdatedAt: Double { updatedAt ?? createdAt }
+
+    // Recompute the cached search haystack from the fields
+    // it derives from. Called at every point those fields
+    // are written: store insert, history load, the sync
+    // wire mapping in, OCR arrival, and edit save — the
+    // only in-place writes to the four fields in the app.
+    mutating func refreshSearchHaystack() {
+        searchHaystack = makeSearchHaystack(text: text, ocrText: ocrText,
+                                            sourceApp: sourceApp, filePath: filePath)
+    }
 
     // A tombstone copy: the same clip, stamped with its deletion
     // time. Synced devices use tombstones to learn a clip is gone
@@ -55,7 +101,7 @@ struct ClipItem: Codable {
     var preview: String {
         switch kind {
         case "image": return "Image"
-        case "file": return filePath.map { ($0 as NSString).lastPathComponent } ?? "File"
+        case "file": return filePath.map { ($0 as NSString).lastPathComponent } ?? remoteFileName ?? "File"
         case "color": return text ?? "Colour"
         default:
             let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -182,6 +228,12 @@ final class ClipStore {
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let decoded = Self.decodeHistory(from: data)
         items = decoded.clips
+        // The search haystack is never persisted (it is not
+        // in ClipItem's CodingKeys), so decoded clips arrive
+        // without one — build it once here rather than on
+        // the first search. Tombstones are never searched
+        // and skip it.
+        for i in items.indices { items[i].refreshSearchHaystack() }
         tombstones = Self.purgedTombstones(decoded.tombstones, now: Date().timeIntervalSince1970)
     }
 
@@ -232,7 +284,14 @@ final class ClipStore {
         if let name = item.linkImageFile { try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(name)) }
     }
 
-    // Insert at top, de-duplicating identical unpinned, unboarded clips.
+    // Insert, de-duplicating identical unpinned, unboarded
+    // clips. The list is newest first: a clip takes the slot
+    // its createdAt earns — the top for anything captured
+    // just now, further down for a clip whose capture
+    // finished late (an image off the transcode queue, perf
+    // audit F2), so a slow capture never jumps above copies
+    // made after it. Equal timestamps land above their
+    // twins, exactly as the old always-on-top insert did.
     func insert(_ item: ClipItem) {
         var item = item
         // Sync-ready stamps: when the clip last changed, and the
@@ -241,10 +300,14 @@ final class ClipStore {
         if item.updatedAt == nil { item.updatedAt = item.createdAt }
         if item.originDevice == nil { item.originDevice = deviceID }
         if item.originPlatform == nil { item.originPlatform = "mac" }
+        // The search haystack is born with the clip (perf
+        // audit F3), so no rebuild ever has to derive it.
+        item.refreshSearchHaystack()
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
-        items.insert(item, at: 0)
+        let slot = items.firstIndex(where: { $0.createdAt <= item.createdAt }) ?? items.count
+        items.insert(item, at: slot)
         trim()
         save()
     }
@@ -279,6 +342,22 @@ final class ClipStore {
         recordTombstone(item)
         deleteImageFile(of: item)
         items.removeAll { $0.id == item.id }
+    }
+
+    // A deletion learned from sync: the tombstone keeps the
+    // origin device's deletion time rather than stamping now,
+    // so last-writer-wins compares the same instant on every
+    // device. The clip leaves the live list and its local
+    // image file goes away, exactly as for a local delete.
+    // The caller passes the incoming clip itself — its
+    // updatedAt already IS the deletion time.
+    func applyRemoteDeletion(_ tombstone: ClipItem) {
+        tombstones.removeAll { $0.id == tombstone.id }
+        tombstones.insert(tombstone, at: 0)
+        if let local = items.first(where: { $0.id == tombstone.id }) {
+            deleteImageFile(of: local)
+        }
+        items.removeAll { $0.id == tombstone.id }
     }
 
     func clearHistory() {
@@ -1365,6 +1444,27 @@ func otpErrorMessage(cognitoType: String?, message: String?) -> String {
     }
 }
 
+// What the user is told when an account deletion does NOT
+// go through. Every one of these paths leaves the account
+// fully intact, and the copy says so — a failed delete
+// must never read like a partial one. status is the HTTP
+// status of the DELETE /account answer (0 = no answer at
+// all: offline, DNS, timeout; 401 also stands in for "no
+// usable token could be had", where a refused refresh has
+// already ended the local session inside validIDToken —
+// the account itself is still not deleted, and the copy
+// says that too).
+func deleteAccountErrorMessage(status: Int) -> String {
+    switch status {
+    case 0:
+        return "Couldn't reach ClipKeep Cloud, so your account has not been deleted. Check your connection and try again."
+    case 401:
+        return "Your sign-in expired before the deletion went through, so your account has not been deleted. Sign in again and try once more."
+    default:
+        return "ClipKeep Cloud couldn't complete the deletion (error \(status)), so your account has not been deleted. Try again in a little while."
+    }
+}
+
 /// The sign-in code a clipboard string carries, if it carries
 /// one (v2.19.4): ignoring spaces and hyphens, the whole string
 /// must be exactly six ASCII digits — "123456", " 123 456\n"
@@ -1380,6 +1480,215 @@ func otpCodeFromClipboard(_ text: String?) -> String? {
           stripped.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 })
     else { return nil }
     return stripped
+}
+
+/// Whether refreshList should do its rebuild (perf audit F1,
+/// Nov 27, 2026): the feed is rebuilt only when someone can
+/// see it. While the panel is visible, every call rebuilds —
+/// exactly the old behaviour. While it is hidden, no call
+/// rebuilds; the caller marks the feed dirty instead and the
+/// work waits for the next open. On the panel-show path
+/// itself (the panel is not yet on screen at the call) a
+/// rebuild happens only when the feed is dirty, so a clean
+/// reopen skips straight past it.
+func feedShouldRebuild(panelVisible: Bool, panelShowing: Bool, dirty: Bool) -> Bool {
+    if panelVisible { return true }
+    return panelShowing && dirty
+}
+
+/// Which pasteboard representation an image copy is captured
+/// from (perf audit F2, Nov 27, 2026): the already-encoded
+/// bytes, exactly as offered — PNG first (lossless, and what
+/// the store has always held), then JPEG — and TIFF only when
+/// nothing encoded was offered, since TIFF pays a transcode.
+/// Returns the stored file's extension for the encoded
+/// formats, "tiff" for the transcode path, and nil when the
+/// pasteboard carries no image representation at all.
+func imageCaptureFormat(hasPNG: Bool, hasJPEG: Bool, hasTIFF: Bool) -> String? {
+    if hasPNG { return "png" }
+    if hasJPEG { return "jpg" }
+    if hasTIFF { return "tiff" }
+    return nil
+}
+
+/// The HTML body a link fetch hands to meta extraction
+/// (perf audit F8, Nov 27, 2026): the page, capped at `limit`
+/// bytes (256 KB by default). The meta tags the fetch wants
+/// live in the <head>, so nothing past the cap is ever read —
+/// but an uncapped page costs a full download's worth of
+/// string conversion and regex scanning per copied link.
+/// When the cap lands mid–UTF-8 sequence, the trailing
+/// partial bytes are dropped: left in, they would fail the
+/// UTF-8 decode of the whole page and drop it to the Latin-1
+/// fallback, garbling every non-ASCII title on it. (A
+/// genuinely Latin-1 page loses only bytes at the unread
+/// tail, and its decode never fails.) A meta tag the cap
+/// cuts in half simply doesn't match — extraction sees one
+/// fewer tag, never a crash or a garbage match.
+func cappedHTMLData(_ data: Data, limit: Int = 262_144) -> Data {
+    let limit = max(0, limit)
+    guard data.count > limit else { return data }
+    let bytes = [UInt8](data.prefix(limit))
+    var end = bytes.count
+    // Walk back over trailing continuation bytes (10xxxxxx)
+    // to the sequence's lead byte.
+    var continuations = 0
+    var i = end - 1
+    while i >= 0, continuations < 3, (bytes[i] & 0xC0) == 0x80 {
+        continuations += 1
+        i -= 1
+    }
+    if i < 0 {
+        end = 0 // nothing but continuation bytes
+    } else if continuations > 0 {
+        let expected: Int
+        switch bytes[i] {
+        case 0xC0...0xDF: expected = 1
+        case 0xE0...0xEF: expected = 2
+        case 0xF0...0xF7: expected = 3
+        default: expected = 0
+        }
+        // A complete sequence at the cut is kept whole;
+        // anything else drops from the lead byte on.
+        if continuations != expected { end = i }
+    } else if bytes[i] >= 0xC0 {
+        // The cut lands immediately after a lead byte whose
+        // continuation bytes never made it.
+        end = i
+    }
+    return Data(bytes[..<end])
+}
+
+/// The search haystack for one clip (perf audit F3,
+/// Nov 27, 2026): the four fields a query is matched
+/// against — text, ocrText, sourceApp, filePath — in that
+/// order, each lowercased, a missing field read as "".
+/// This is exactly the per-field preparation visibleItems
+/// used to redo for every clip on every rebuild; it now
+/// happens once, when a clip's content changes, and the
+/// result is cached on the clip (see ClipItem.searchHaystack).
+/// Four separate strings, never one joined string: the
+/// match test is per field, and a joined string could
+/// match a query spanning a field boundary.
+func makeSearchHaystack(text: String?, ocrText: String?, sourceApp: String?, filePath: String?) -> [String] {
+    [text, ocrText, sourceApp, filePath].map { ($0 ?? "").lowercased() }
+}
+
+/// Whether a cached haystack matches a query (perf audit
+/// F3): the query — already trimmed and lowercased by the
+/// caller — matches when any ONE field contains it. This
+/// is the identical test the uncached code ran field by
+/// field, so a cached clip and an uncached one answer
+/// every query the same way.
+func searchHaystackMatches(_ haystack: [String], query: String) -> Bool {
+    haystack.contains { $0.contains(query) }
+}
+
+/// The pill-badge counts for the whole history in ONE
+/// pass (perf audit F3): previously each of the six tabs
+/// ran its own full filter over the store — six passes,
+/// two of them re-deriving the link test per clip — on
+/// every rebuild. The buckets replicate countForType's
+/// branches exactly: "link" is the derived link test (a
+/// text clip whose whole text is one URL), "text" is the
+/// text clips that are not links, "all" is everything,
+/// and image/file/color are plain kind matches. Clips of
+/// any other kind fall in no bucket but "all", exactly as
+/// before — the tab list has no other kinds.
+func pillTypeCounts(for items: [ClipItem]) -> [String: Int] {
+    var counts: [String: Int] = ["all": items.count, "text": 0, "link": 0,
+                                  "image": 0, "file": 0, "color": 0]
+    for item in items {
+        if clipIsLink(kind: item.kind, text: item.text) {
+            counts["link"]! += 1
+        } else if item.kind == "text" {
+            counts["text"]! += 1
+        } else if item.kind == "image" || item.kind == "file" || item.kind == "color" {
+            counts[item.kind]! += 1
+        }
+    }
+    return counts
+}
+
+/// The board popup's entries below its two fixed rows
+/// (perf audit F3): the saved boards in their saved
+/// order, then any board a clip is filed under that is
+/// not saved, in first-appearance order, duplicates
+/// collapsed. This list IS the menu's variable content,
+/// so refreshList rebuilds the menu only when the list
+/// differs from the last build — and a board rename,
+/// creation, deletion, or first filing under an unsaved
+/// board all change it.
+func boardPopupNames(boards: [String], itemBoards: [String?]) -> [String] {
+    var names = boards
+    for board in itemBoards {
+        if let board, !names.contains(board) { names.append(board) }
+    }
+    return names
+}
+
+/// The app popup's entries below "All apps" (perf audit
+/// F3): the distinct source apps across the history,
+/// sorted. Like the board list, this is the menu's whole
+/// variable content and therefore its change signal — a
+/// first clip from a new app changes it; any other edit
+/// to a clip does not.
+func appPopupNames(sourceApps: [String?]) -> [String] {
+    Set(sourceApps.compactMap { $0 }).sorted()
+}
+
+/// The decoded-byte cost of one cached thumbnail (perf
+/// audit F5): width × height × 4 bytes (RGBA) of the
+/// thumbnail actually cached — the number NSCache charges
+/// against its budget for the entry.
+func thumbnailByteCost(width: Int, height: Int) -> Int {
+    max(0, width) * max(0, height) * 4
+}
+
+/// The thumbnail cache's total byte budget (perf audit F5).
+/// A 552px thumbnail costs at most 552 × 552 × 4 ≈ 1.2 MB
+/// (a square image) and typically ~0.7 MB (a 16:9
+/// screenshot), so 48 MB holds roughly 40–70 thumbnails —
+/// several screenfuls of the card feed plus scroll
+/// headroom — while capping the cache's worst case far
+/// below the old dictionary's 300 entries (up to ~350 MB
+/// at the same per-image cost) before its wipe-all cliff.
+let thumbnailCacheBudgetBytes = 48 * 1024 * 1024
+
+/// In-flight bookkeeping for background thumbnail decodes
+/// (perf audit F5): the first requester for a file starts
+/// its decode; later requesters for the same file while it
+/// runs are coalesced onto that one decode instead of
+/// starting duplicates. Main thread only, like the cache
+/// and the waiter list it guards.
+struct ThumbnailLoadBookkeeping {
+    private(set) var inFlight: Set<String> = []
+
+    func isInFlight(_ name: String) -> Bool { inFlight.contains(name) }
+
+    /// True when this call starts the decode (the name was
+    /// not already in flight).
+    mutating func begin(_ name: String) -> Bool {
+        inFlight.insert(name).inserted
+    }
+
+    mutating func finish(_ name: String) {
+        inFlight.remove(name)
+    }
+}
+
+/// The "552 × 311" line under an image card's picture: the
+/// thumbnail's own pixel size, in the exact styling rowView
+/// has always built it with. Factored out (perf audit F5)
+/// because the line is now built in two places —
+/// synchronously when the thumbnail was already cached,
+/// and at decode-landing time when it was not.
+func thumbnailDimsLabel(for img: NSImage) -> NSTextField? {
+    guard let rep = img.representations.first else { return nil }
+    let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
+    dims.font = NSFont.systemFont(ofSize: 11)
+    dims.textColor = .secondaryLabelColor
+    return dims
 }
 
 // Tokens in ONE generic-password item, marked
@@ -1472,10 +1781,10 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
 
     // Wired by AppController: refresh the panel + Settings on
     // every transition, show the "not live yet" alert, and
-    // the delete-unavailable note.
+    // surface why an account deletion didn't go through.
     var onStateChange: (() -> Void)?
     var onNotConfigured: (() -> Void)?
-    var onDeleteUnavailable: (() -> Void)?
+    var onDeleteFailed: ((String) -> Void)?
     // The window the system auth sheet anchors to — the
     // Settings window or the panel, whichever invoked it.
     weak var anchorWindow: NSWindow?
@@ -1613,17 +1922,40 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
         guard AuthConfig.isConfigured, let current = session,
               current.needsRefresh(at: Date().timeIntervalSince1970),
               !current.refreshToken.isEmpty else { return }
+        validIDToken(forceRefresh: true) { _ in }
+    }
+
+    // A usable ID token, for the sync engine's API calls:
+    // the stored token while it is fresh, a refreshed one
+    // otherwise — or forced, after the API answered 401.
+    // The completion runs on the main queue. A refused
+    // refresh ends the session exactly as refreshIfNeeded
+    // always has (Keychain cleared, signed out quietly,
+    // never a modal); any other failure also completes nil,
+    // and the caller decides whether it was expiry or
+    // weather.
+    func validIDToken(forceRefresh: Bool, completion: @escaping (String?) -> Void) {
+        guard let current = session else { completion(nil); return }
+        if !forceRefresh, !current.needsRefresh(at: Date().timeIntervalSince1970) {
+            completion(current.idToken)
+            return
+        }
+        guard AuthConfig.isConfigured, !current.refreshToken.isEmpty else {
+            completion(nil)
+            return
+        }
         performTokenRequest(form: [
             "grant_type": "refresh_token",
             "client_id": AuthConfig.clientID,
             "refresh_token": current.refreshToken
         ]) { [weak self] newSession in
             if let newSession {
-                self?.state = .signedIn(newSession.identity)
+                completion(newSession.idToken)
             } else {
                 self?.session = nil
                 AuthKeychain.clear()
                 self?.state = .signedOut
+                completion(nil)
             }
         }
     }
@@ -1844,13 +2176,1166 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
         state = .signedOut
     }
 
-    // Skeleton: the DELETE /account endpoint doesn't exist
-    // yet, so there is nothing honest to call. AppController
-    // confirms with the user first, then lands here — the
-    // answer is "enabled when sync launches", never a fake
-    // deletion.
-    func deleteAccount() {
-        onDeleteUnavailable?()
+    // Account deletion: DELETE /account wipes the Cognito
+    // user, every sync row and every stored image
+    // server-side. AppController confirms with the user
+    // first, then lands here. On success the completion
+    // receives the deleted account's subject — AppController
+    // finishes the local half that lives outside
+    // AuthManager through it (the sync engine's record for
+    // the account, the sync toggle) — while the session
+    // half happens here, as the same plain teardown as
+    // signOut's local part, minus the revoke: the tokens
+    // died with the user, so there is nothing to revoke.
+    // The teardown is assignments only, so it cannot half
+    // happen: once the server has said yes, this Mac lands
+    // signed out no matter what. On any failure the
+    // account AND the local session stay exactly as they
+    // were, and the reason surfaces through onDeleteFailed
+    // — with one inherited exception: if Cognito refuses
+    // the token refresh mid-flight, validIDToken ends the
+    // local session as it always has; the message still
+    // says plainly that the account was not deleted.
+    func deleteAccount(completion: @escaping (String) -> Void) {
+        guard let current = session else { return }
+        let subject = current.identity.subject
+        performDeleteAccount(isRetry: false) { [weak self] status in
+            guard let self else { return }
+            if (200..<300).contains(status) {
+                self.session = nil
+                AuthKeychain.clear()
+                self.otpSession = nil
+                self.otpError = nil
+                self.otpPhase = .idle
+                self.state = .signedOut
+                completion(subject)
+            } else {
+                self.onDeleteFailed?(deleteAccountErrorMessage(status: status))
+            }
+        }
+    }
+
+    // One DELETE /account round trip under the sync
+    // engine's auth rule (SYNC-ENGINE-DESIGN §3): the
+    // current ID token, and on 401 exactly one forced
+    // refresh and one retry. The completion runs on the
+    // main queue with the HTTP status — 0 when no answer
+    // arrived at all, 401 also when no token could be had.
+    private func performDeleteAccount(isRetry: Bool, completion: @escaping (Int) -> Void) {
+        validIDToken(forceRefresh: isRetry) { [weak self] token in
+            guard let self, let token else { completion(401); return }
+            guard let url = URL(string: "\(SyncEngine.apiBase)/account") else {
+                completion(0)
+                return
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "DELETE"
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                DispatchQueue.main.async {
+                    if status == 401, !isRetry {
+                        self.performDeleteAccount(isRetry: true, completion: completion)
+                    } else {
+                        completion(status)
+                    }
+                }
+            }.resume()
+        }
+    }
+}
+
+// MARK: - Sync engine (ClipKeep Cloud)
+//
+// The Mac half of the deployed sync API (SYNC-ENGINE-DESIGN.md):
+// push/pull against the API Gateway base below, every call
+// carrying the Cognito ID token. Ordering never trusts this
+// Mac's clock for sequence — the server assigns a per-user
+// rev to every accepted write, and the pull watermark below
+// is that rev. Within one clip, last-writer-wins runs on
+// updatedAt, the server enforcing it with a conditional
+// write and this engine mirroring the same rule when a pull
+// lands, so the two never fight.
+//
+// The pure pieces (the wire mapping both directions, the
+// acceptance rule, watermark advancement, batching) are free
+// functions so tests.swift can pin them; SyncEngine itself
+// is transport + state and is only ever driven from
+// AppController, on the main queue.
+
+struct SyncImageRef: Codable, Equatable {
+    var file: String        // the cloud object key
+    var sha256: String
+    var width: Int?
+    var height: Int?
+}
+
+struct SyncFileRef: Codable, Equatable {
+    var name: String
+    var size: Int
+    var bytesSynced: Bool
+}
+
+struct SyncOrigin: Codable, Equatable {
+    var deviceId: String
+    var platform: String
+}
+
+// The on-the-wire clip (backend ClipRecord, schema 1), plus
+// the two server-stamped fields a pull carries back. Clients
+// never set rev/serverUpdatedAt — they stay nil on the way
+// out, and the synthesized encoder omits nil keys.
+struct SyncClipRecord: Codable, Equatable {
+    var schema: Int
+    var id: String
+    var kind: String        // "text", "link", "image", "file", "color"
+    var text: String?
+    var linkTitle: String?
+    var image: SyncImageRef?
+    var ocrText: String?
+    var file: SyncFileRef?
+    var sourceApp: String?
+    var sourceId: String?
+    var createdAt: Double
+    var updatedAt: Double
+    var pinned: Bool
+    var board: String?
+    var origin: SyncOrigin
+    var deleted: Bool
+    var rev: Int?
+    var serverUpdatedAt: Double?
+}
+
+struct SyncPullResponse: Codable {
+    var items: [SyncClipRecord]
+    var currentRev: Int
+    var nextSinceRev: Int
+    var hasMore: Bool
+}
+
+struct SyncPushRequest: Codable {
+    var clips: [SyncClipRecord]
+}
+
+struct SyncPushResult: Codable {
+    var id: String
+    var rev: Int
+    var applied: Bool
+    var current: SyncClipRecord?   // the winning stored version, when applied == false
+}
+
+struct SyncPushResponse: Codable {
+    var currentRev: Int
+    var results: [SyncPushResult]
+}
+
+struct SyncPresignResponse: Codable {
+    var exists: Bool
+    var key: String
+    var uploadUrl: String?
+    var downloadUrl: String?
+    var expiresIn: Int?
+}
+
+// The engine's per-account record, persisted as JSON in
+// UserDefaults. Keyed by the Cognito sub: a different
+// account never inherits a watermark or an outbox — the
+// engine starts it fresh (workingAccount(for:)).
+struct SyncAccountState: Codable {
+    var subject: String
+    var watermark: Int = 0              // last fully-applied pull rev
+    var outbox: [String] = []           // clip ids awaiting push, oldest first
+    var ackedTombstones: [String: Double] = [:]   // id → deletion time the server has
+    var firstSyncDone: Bool = false
+    var lastSyncAt: Double? = nil
+}
+
+// The link test, shared by AppController.isLinkItem and the
+// wire mapping: a text clip whose whole trimmed text is one
+// http/https URL. "link" is not a stored kind on the Mac —
+// it is derived here, and made explicit only on the wire.
+func clipIsLink(kind: String, text: String?) -> Bool {
+    guard kind == "text", let raw = text else { return false }
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.contains(" "), !t.contains("\n"),
+          let url = URL(string: t), let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https", url.host != nil else { return false }
+    return true
+}
+
+// Local clip → wire record. The image ref is precomputed by
+// the caller (it needs file bytes and a presign round trip);
+// fileSize likewise (the file's on-disk size, when readable).
+// deleted marks the record as a tombstone push.
+func syncRecord(from item: ClipItem, image: SyncImageRef?, fileSize: Int?,
+                deviceID: String, deleted: Bool) -> SyncClipRecord {
+    var file: SyncFileRef?
+    if item.kind == "file" {
+        file = SyncFileRef(
+            name: item.filePath.map { ($0 as NSString).lastPathComponent } ?? item.remoteFileName ?? "File",
+            size: fileSize ?? 0,
+            bytesSynced: false)
+    }
+    return SyncClipRecord(
+        schema: 1,
+        id: item.id,
+        kind: clipIsLink(kind: item.kind, text: item.text) ? "link" : item.kind,
+        text: item.text,
+        linkTitle: item.linkTitle,
+        image: item.kind == "image" ? image : nil,
+        ocrText: item.ocrText,
+        file: file,
+        sourceApp: item.sourceApp,
+        sourceId: item.sourceBundleID,
+        createdAt: item.createdAt,
+        updatedAt: item.effectiveUpdatedAt,
+        pinned: item.pinned,
+        board: item.board,
+        origin: SyncOrigin(deviceId: item.originDevice ?? deviceID,
+                           platform: item.originPlatform ?? "mac"),
+        deleted: deleted,
+        rev: nil,
+        serverUpdatedAt: nil)
+}
+
+// Wire record → local clip. Image bytes and file bytes are
+// NOT here: a pulled image clip lands metadata-first (its
+// cloud sha/key ride along for the lazy fetch), and a pulled
+// file clip keeps only its name — v1 never moves file bytes.
+func clipItem(from record: SyncClipRecord) -> ClipItem {
+    var item = ClipItem(id: record.id,
+                        kind: record.kind == "link" ? "text" : record.kind,
+                        text: record.text, imageFile: nil,
+                        createdAt: record.createdAt, pinned: record.pinned,
+                        filePath: nil, sourceApp: record.sourceApp,
+                        sourceBundleID: record.sourceId,
+                        ocrText: record.ocrText, board: record.board,
+                        contentHash: nil)
+    item.linkTitle = record.linkTitle
+    item.updatedAt = record.updatedAt
+    item.originDevice = record.origin.deviceId
+    item.originPlatform = record.origin.platform
+    item.remoteImageSHA256 = record.image?.sha256
+    item.remoteImageKey = record.image?.file
+    item.remoteFileName = record.file?.name
+    // A pulled clip is born with its search haystack (perf
+    // audit F3): every path that lands one in the store —
+    // the appends and the whole-item replacements in the
+    // pull merge and the push adoption — comes through
+    // here, so a remote version can never be searched by
+    // its predecessor's text.
+    item.refreshSearchHaystack()
+    return item
+}
+
+// The acceptance rule for a pulled record, mirroring the
+// server's push condition (updatedAt <= incoming applies):
+// a strictly newer record wins; an older one loses; on an
+// exact tie the origin device id decides — the
+// lexicographically greater id wins — so two devices
+// holding the same clip at the same instant converge on
+// the same copy instead of flip-flopping.
+func syncAccepts(incomingUpdatedAt: Double, incomingDevice: String,
+                 localUpdatedAt: Double, localDevice: String) -> Bool {
+    if incomingUpdatedAt != localUpdatedAt { return incomingUpdatedAt > localUpdatedAt }
+    return incomingDevice > localDevice
+}
+
+// The watermark moves ONLY when a pull page was applied in
+// full — a half-applied page must be re-fetched, not
+// skipped — and it never moves backwards.
+func syncAdvancedWatermark(current: Int, pageLastRev: Int, fullyApplied: Bool) -> Int {
+    fullyApplied ? max(current, pageLastRev) : current
+}
+
+// Split the outbox into push batches (the API caps a push
+// at 100 clips), oldest first, order preserved.
+func syncBatches<T>(_ items: [T], limit: Int = 100) -> [[T]] {
+    guard limit > 0, !items.isEmpty else { return [] }
+    var batches: [[T]] = []
+    var index = 0
+    while index < items.count {
+        batches.append(Array(items[index ..< min(index + limit, items.count)]))
+        index += limit
+    }
+    return batches
+}
+
+// Whether a local mutation must be filed in the sync
+// outbox (perf audit F6). Filing is worth its bookkeeping
+// only once an account record exists on this Mac — the
+// record is created by the first sync cycle, so a real
+// subject means some account has synced (or started to)
+// here. Before that, filing buys nothing: a fresh
+// account's first sync files the whole local history
+// anyway (the push phase's seeding), and for a user who
+// never signs in the outbox could never drain — it would
+// grow with every clip, pure cost per mutation. Once a
+// record exists, EVERY mutation is filed — including
+// ones made while signed out after having synced, whose
+// edits and captures must be waiting in the outbox at
+// the next sign-in (deletes are doubly covered: the
+// push phase's tombstone sweep re-files unacknowledged
+// deletions on every cycle).
+func syncShouldEnqueue(for acct: SyncAccountState) -> Bool {
+    !acct.subject.isEmpty
+}
+
+/// An id → position index over the store's items, built
+/// once per pull page (perf audit F9): the merge used to
+/// run a linear firstIndex scan per incoming record —
+/// O(page × history). Positions are exact while the page
+/// only replaces in place and appends (an append's
+/// position never moves, and the merge notes each one);
+/// a removal shifts everything after it, so a removal
+/// marks the index stale and the next lookup rebuilds it
+/// from the live array. A lookup therefore always answers
+/// against the array as it stands at that moment —
+/// including for a clip appended earlier in the same page,
+/// which a tombstone later in that page must still find.
+/// Duplicate ids (which the store should never hold)
+/// resolve to the first position, exactly like firstIndex.
+struct PullPageIndex {
+    private var byID: [String: Int] = [:]
+    private var stale = true
+
+    /// The position of the clip with this id in `items`,
+    /// or nil. Rebuilds from `items` first when a removal
+    /// has invalidated the recorded positions.
+    mutating func index(of id: String, in items: [ClipItem]) -> Int? {
+        if stale {
+            byID = [:]
+            for (position, item) in items.enumerated() where byID[item.id] == nil {
+                byID[item.id] = position
+            }
+            stale = false
+        }
+        return byID[id]
+    }
+
+    /// Note a clip appended at `position`. Ignored while
+    /// stale — the rebuild on the next lookup sees the
+    /// appended clip in the array anyway — and never
+    /// overwrites an existing entry, so first-occurrence
+    /// semantics survive.
+    mutating func noteAppended(id: String, at position: Int) {
+        guard !stale, byID[id] == nil else { return }
+        byID[id] = position
+    }
+
+    /// A clip left the list: positions after it shifted,
+    /// so the recorded ones are no longer trustworthy.
+    mutating func noteRemoval() { stale = true }
+}
+
+/// The outbox after a push batch's results land (perf
+/// audit F9): every id the server answered for drains —
+/// applied, or not applied with its stored version
+/// adopted; the drain was never conditional on the
+/// outcome — and ids it never mentioned stay filed for
+/// the next trigger. One filter pass over the outbox for
+/// the whole batch, replacing a removeAll per result;
+/// the survivors keep their order, and a filed id drains
+/// completely, exactly as removeAll drained it.
+func syncOutboxAfterResults(_ outbox: [String], answeredIDs: Set<String>) -> [String] {
+    guard !answeredIDs.isEmpty else { return outbox }
+    return outbox.filter { !answeredIDs.contains($0) }
+}
+
+/// Coalesces one sync cycle's feed refreshes into a
+/// single rebuild (perf audit F9): the cycle's mutation
+/// points note changes as they happen — per changed pull
+/// page, per push batch that adopts a server version —
+/// and the cycle's end takes the pending flag, rebuilding
+/// exactly once when anything was noted and not at all
+/// when the cycle changed nothing.
+struct SyncCycleRefresh {
+    private(set) var pending = false
+
+    mutating func noteChange() { pending = true }
+
+    /// The pending flag, consumed: true exactly once per
+    /// stretch of noted changes.
+    @discardableResult
+    mutating func takePending() -> Bool {
+        defer { pending = false }
+        return pending
+    }
+}
+
+func syncContentType(forExt ext: String) -> String {
+    switch ext.lowercased() {
+    case "jpg", "jpeg": return "image/jpeg"
+    case "gif": return "image/gif"
+    case "webp": return "image/webp"
+    case "heic": return "image/heic"
+    case "tiff": return "image/tiff"
+    default: return "image/png"
+    }
+}
+
+final class SyncEngine {
+    enum State: Equatable {
+        case idle            // up to date (or never run)
+        case syncing
+        case offline         // the last attempt got no usable answer
+        case signInExpired   // 401 even after one forced refresh
+    }
+
+    private(set) var state: State = .idle {
+        didSet { if state != oldValue { onStateChange?() } }
+    }
+    // Mirrors AuthManager's wiring: AppController refreshes
+    // the Sync view + Settings Account tab on every change.
+    var onStateChange: (() -> Void)?
+    weak var app: AppController?
+
+    private var running = false
+    private var followUpNeeded = false
+    // Account generations: resetAccountState (account
+    // deletion) bumps stateGeneration, and a cycle
+    // remembers the generation it started in
+    // (cycleGeneration). The moment they diverge, the
+    // cycle is working for an account that no longer
+    // exists and must stop without persisting anything.
+    private var stateGeneration = 0
+    private var cycleGeneration = 0
+    private var debounceWork: DispatchWorkItem?
+    private var imageFetchesInFlight: Set<String> = []
+    // Clips whose bytes the cloud answered exists:false for —
+    // a normal state (the origin device hasn't uploaded, or
+    // the object is gone), not an error; don't ask again
+    // this launch.
+    private var imageFetchMisses: Set<String> = []
+    // The one in-memory copy of the persisted account
+    // record (perf audit F6): decoded from UserDefaults
+    // exactly once, lazily on first touch, mutated in
+    // place, and written back debounced — the enqueue
+    // path never decodes. Like everything else in the
+    // engine, the cache is touched only on the main
+    // queue (mutations arrive there, cycle completions
+    // land there, the persist timer fires there).
+    private var cachedAccount: SyncAccountState?
+    private var persistWork: DispatchWorkItem?
+    // The running cycle's deferred feed refresh (perf
+    // audit F9): the pull merge and the push adoption note
+    // their changes here instead of rebuilding per page /
+    // per batch, and the cycle's end — finishCycle, or
+    // abortOrphanedCycle for a cycle whose account went
+    // away mid-flight — flushes exactly one rebuild. Only
+    // the cycle's own calls defer; user actions keep
+    // calling refreshList directly.
+    private var cycleRefresh = SyncCycleRefresh()
+    // How long a state change may sit in memory before
+    // it must reach disk. Bounded and small: a crash
+    // inside the window loses at most this much
+    // bookkeeping (mutations re-file on their next edit;
+    // deletions also ride the push phase's tombstone
+    // sweep), and the real durability points — a cycle
+    // starting or finishing, sign-out, account reset,
+    // termination — all flush immediately.
+    private static let persistDelay: TimeInterval = 2
+
+    static let apiBase = "https://ajiilxo2e6.execute-api.us-east-1.amazonaws.com"
+    private static let stateKey = "ClipKeepSyncStateV1"
+
+    // MARK: Persisted per-account state
+
+    // The account record, from the in-memory cache —
+    // decoded from UserDefaults exactly once, on first
+    // touch. A missing or unreadable record reads as
+    // the empty-subject fresh record, as before.
+    private func storedAccount() -> SyncAccountState {
+        if let cachedAccount { return cachedAccount }
+        var acct = SyncAccountState(subject: "")
+        if let data = UserDefaults.standard.data(forKey: Self.stateKey),
+           let decoded = try? JSONDecoder().decode(SyncAccountState.self, from: data) {
+            acct = decoded
+        }
+        cachedAccount = acct
+        return acct
+    }
+
+    // File a new version of the record: the cache takes
+    // it now; disk takes it within persistDelay. The
+    // write coalesces — a burst of mutations costs one
+    // encode, not one encode + defaults write each.
+    private func saveStoredAccount(_ acct: SyncAccountState) {
+        cachedAccount = acct
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistCachedAccount() }
+        persistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.persistDelay, execute: work)
+    }
+
+    // Write the cached record to UserDefaults now,
+    // cancelling any pending debounced write. The
+    // durability points call this: a cycle starting and
+    // finishing (runCycle / finishCycle), sign-out,
+    // account reset, and app termination — the moments
+    // where losing the last mutations would actually
+    // matter. With no cache there is nothing to write:
+    // no record is conjured up for a user who never
+    // had one.
+    func persistCachedAccount() {
+        persistWork?.cancel()
+        persistWork = nil
+        guard let cachedAccount,
+              let data = try? JSONEncoder().encode(cachedAccount) else { return }
+        UserDefaults.standard.set(data, forKey: Self.stateKey)
+    }
+
+    // The record a cycle works on: the stored one when it
+    // belongs to this account, a fresh one otherwise.
+    private func workingAccount(for subject: String) -> SyncAccountState {
+        let stored = storedAccount()
+        return stored.subject == subject ? stored : SyncAccountState(subject: subject)
+    }
+
+    // The last completed sync for the CURRENTLY signed-in
+    // account (nil for any other account, or never).
+    var displayLastSyncAt: Double? {
+        guard let subject = app?.auth.session?.identity.subject else { return nil }
+        let stored = storedAccount()
+        return stored.subject == subject ? stored.lastSyncAt : nil
+    }
+
+    // Account deletion's engine half, called from
+    // AppController once the server has confirmed the
+    // wipe: the deleted account's record must not survive
+    // — no watermark, no outbox, no acknowledged
+    // tombstones — and a cycle still in flight for it
+    // must not write the record back (the generation bump
+    // is what orphans it; see cycleIsCurrent). A record
+    // belonging to a different account is left alone: it
+    // isn't this deletion's to clear. (In practice the
+    // stored record is the deleted account's — only one
+    // is ever kept.)
+    func resetAccountState(for subject: String) {
+        stateGeneration += 1
+        debounceWork?.cancel()
+        debounceWork = nil
+        followUpNeeded = false
+        let stored = storedAccount()
+        if stored.subject == subject || stored.subject.isEmpty {
+            // The cached copy and any pending debounced
+            // write go too: a write landing after this
+            // removal would resurrect the deleted
+            // account's record (watermark, outbox, acked
+            // tombstones) from beyond the wipe. Cancelling
+            // the work item stops the scheduled write, and
+            // clearing the cache means even a write that
+            // somehow still ran would find nothing to
+            // write. Every later save builds its record
+            // from storedAccount() — post-reset state —
+            // so no pre-reset values can come back either.
+            persistWork?.cancel()
+            persistWork = nil
+            cachedAccount = nil
+            UserDefaults.standard.removeObject(forKey: Self.stateKey)
+        }
+        if state != .idle { state = .idle }
+    }
+
+    // True while the running cycle still belongs to the
+    // current account generation.
+    private var cycleIsCurrent: Bool { cycleGeneration == stateGeneration }
+
+    // An orphaned cycle stops here: no outcome, no
+    // persisted last-sync, nothing — its account is gone.
+    // Its feed changes are still real, though (pages it
+    // applied before the orphaning were saved), so the
+    // deferred refresh flushes like any cycle end — and
+    // flushing here is what guarantees the deferral can
+    // never be left stuck on for the next cycle.
+    private func abortOrphanedCycle() {
+        running = false
+        followUpNeeded = false
+        state = .idle
+        flushCycleRefresh()
+    }
+
+    // A sync-cycle mutation that changes the feed (perf
+    // audit F9): note it and mark the feed dirty — F1's
+    // flag, so a panel opened mid-cycle rebuilds on its
+    // show path as it would for any dirty feed — instead
+    // of rebuilding now. The cycle's end flushes one
+    // rebuild for everything it noted.
+    private func noteCycleFeedChange() {
+        cycleRefresh.noteChange()
+        app?.feedDirty = true
+    }
+
+    // The cycle's single end-of-cycle rebuild: fires only
+    // when the cycle actually changed something. Routed
+    // through refreshList, so F1 still decides what a
+    // hidden panel does (nothing — the dirty flag set at
+    // note time carries the change to the next open).
+    private func flushCycleRefresh() {
+        if cycleRefresh.takePending() { app?.refreshList() }
+    }
+
+    // MARK: Triggers
+
+    // A local mutation files its clip id in the outbox —
+    // the drain decides later whether it goes anywhere.
+    // The filing itself is in-memory now (perf audit F6):
+    // a set insert against the cached record, persisted
+    // debounced — not a decode + encode + defaults write
+    // per mutation. And it happens only once an account
+    // record exists on this Mac (syncShouldEnqueue):
+    // before that there is nothing to file against, and
+    // the first sync's seeding makes the backlog moot.
+    // The debounced-sync trigger fires either way, as
+    // before. (Mutations made under a different account
+    // than the stored record's are still safe: a fresh
+    // account's first sync files the whole local history
+    // anyway.)
+    func enqueue(_ id: String) {
+        var acct = storedAccount()
+        if syncShouldEnqueue(for: acct), !acct.outbox.contains(id) {
+            acct.outbox.append(id)
+            saveStoredAccount(acct)
+        }
+        scheduleDebouncedSync()
+    }
+
+    private func scheduleDebouncedSync() {
+        debounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.syncNow() }
+        debounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    // The panel opened: catch up if the last sync is stale.
+    func notePanelOpened() {
+        guard let last = displayLastSyncAt else { syncNow(); return }
+        if Date().timeIntervalSince1970 - last > 60 { syncNow() }
+    }
+
+    // One sync cycle, when there's anything to run it with.
+    // Signed out or sync off, the engine is inert — the app
+    // behaves exactly as it did before sync existed.
+    func syncNow() {
+        guard let app, app.syncEnabled, app.auth.session != nil else { return }
+        if running { followUpNeeded = true; return }
+        runCycle()
+    }
+
+    // MARK: One cycle — pull, then push
+
+    private func runCycle() {
+        guard let app, let session = app.auth.session else { return }
+        running = true
+        cycleGeneration = stateGeneration
+        state = .syncing
+        let subject = session.identity.subject
+        // Flush any debounced bookkeeping before the
+        // cycle reads state, then persist the working
+        // record up front, so an account switch is
+        // durable even if this cycle dies early.
+        persistCachedAccount()
+        saveStoredAccount(workingAccount(for: subject))
+        persistCachedAccount()
+        pullPhase(subject: subject)
+    }
+
+    private func finishCycle(_ outcome: State, synced: Bool = false) {
+        if synced, cycleIsCurrent, let subject = app?.auth.session?.identity.subject {
+            var acct = workingAccount(for: subject)
+            acct.lastSyncAt = Date().timeIntervalSince1970
+            saveStoredAccount(acct)
+        }
+        // A finished cycle is a durability point: the
+        // watermark, the drained outbox and the acked
+        // tombstones it produced reach disk now, not
+        // whenever the debounce happens to land. (An
+        // orphaned cycle never gets here — it aborts
+        // through abortOrphanedCycle and persists
+        // nothing.)
+        if cycleIsCurrent { persistCachedAccount() }
+        running = false
+        state = outcome
+        // One rebuild for the whole cycle (perf audit F9),
+        // flushed before any follow-up cycle starts so the
+        // panel shows this cycle's end state and the next
+        // cycle defers its own changes afresh.
+        flushCycleRefresh()
+        if followUpNeeded {
+            followUpNeeded = false
+            if outcome == .idle || outcome == .offline { syncNow() }
+        }
+    }
+
+    private func pullPhase(subject: String) {
+        guard cycleIsCurrent else { abortOrphanedCycle(); return }
+        guard app != nil else { finishCycle(.offline); return }
+        let watermark = workingAccount(for: subject).watermark
+        guard let url = URL(string: "\(Self.apiBase)/sync/pull?sinceRev=\(watermark)") else {
+            finishCycle(.offline)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        apiCall(request) { [weak self] data, status in
+            guard let self else { return }
+            if status == 401 { self.finishCycle(.signInExpired); return }
+            guard status == 200, let data,
+                  let page = try? JSONDecoder().decode(SyncPullResponse.self, from: data) else {
+                self.finishCycle(.offline)
+                return
+            }
+            self.applyPullPage(page, subject: subject)
+            if page.hasMore {
+                self.pullPhase(subject: subject)
+            } else {
+                self.pushPhase(subject: subject)
+            }
+        }
+    }
+
+    // Apply one pull page in rev order, then — and only
+    // then — advance the watermark to the page's end.
+    // Record lookups go through a per-page id index (perf
+    // audit F9) instead of a linear scan per record; the
+    // merge's decisions and mutations are unchanged.
+    private func applyPullPage(_ page: SyncPullResponse, subject: String) {
+        guard cycleIsCurrent else { abortOrphanedCycle(); return }
+        guard let app else { return }
+        var acct = workingAccount(for: subject)
+        var changed = false
+        var insertedAny = false
+        var pageIndex = PullPageIndex()
+        for record in page.items {
+            if record.deleted {
+                // Already the server's state: acknowledge it
+                // locally so the push sweep never re-sends it.
+                acct.ackedTombstones[record.id] = record.updatedAt
+                if pageIndex.index(of: record.id, in: app.store.items) != nil {
+                    app.store.applyRemoteDeletion(clipItem(from: record))
+                    pageIndex.noteRemoval()
+                    changed = true
+                } else if let stone = app.store.tombstones.first(where: { $0.id == record.id }),
+                          record.updatedAt > stone.effectiveUpdatedAt {
+                    app.store.applyRemoteDeletion(clipItem(from: record))
+                }
+                continue
+            }
+            if let stone = app.store.tombstones.first(where: { $0.id == record.id }) {
+                // Deleted here; the incoming copy wins only
+                // if it is strictly newer than the deletion.
+                guard record.updatedAt > stone.effectiveUpdatedAt else {
+                    if !acct.outbox.contains(record.id) { acct.outbox.append(record.id) }
+                    continue
+                }
+                app.store.tombstones.removeAll { $0.id == record.id }
+                app.store.items.append(clipItem(from: record))
+                pageIndex.noteAppended(id: record.id, at: app.store.items.count - 1)
+                changed = true
+                insertedAny = true
+                continue
+            }
+            if let idx = pageIndex.index(of: record.id, in: app.store.items) {
+                let local = app.store.items[idx]
+                if syncAccepts(incomingUpdatedAt: record.updatedAt, incomingDevice: record.origin.deviceId,
+                               localUpdatedAt: local.effectiveUpdatedAt, localDevice: local.originDevice ?? "") {
+                    var replacement = clipItem(from: record)
+                    // The same image already on disk: keep the
+                    // local file (and its dedupe hash) rather
+                    // than refetching identical bytes.
+                    if record.kind == "image", let localName = local.imageFile,
+                       local.remoteImageSHA256 == record.image?.sha256 {
+                        replacement.imageFile = localName
+                        replacement.contentHash = local.contentHash
+                    }
+                    app.store.items[idx] = replacement
+                    changed = true
+                } else if local.effectiveUpdatedAt > record.updatedAt {
+                    // Our copy is the newer one: queue it so
+                    // the server converges on it.
+                    if !acct.outbox.contains(record.id) { acct.outbox.append(record.id) }
+                }
+            } else {
+                app.store.items.append(clipItem(from: record))
+                pageIndex.noteAppended(id: record.id, at: app.store.items.count - 1)
+                changed = true
+                insertedAny = true
+            }
+        }
+        if insertedAny {
+            // Feed order: pinned first, then newest — the
+            // same comparator togglePin re-sorts with.
+            app.store.items.sort { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                return a.createdAt > b.createdAt
+            }
+        }
+        acct.watermark = syncAdvancedWatermark(current: acct.watermark,
+                                               pageLastRev: page.nextSinceRev,
+                                               fullyApplied: true)
+        saveStoredAccount(acct)
+        if changed {
+            app.store.save()
+            noteCycleFeedChange()
+        }
+    }
+
+    private func pushPhase(subject: String) {
+        guard cycleIsCurrent else { abortOrphanedCycle(); return }
+        guard let app else { finishCycle(.offline); return }
+        var acct = workingAccount(for: subject)
+        // First sync for this account: everything local the
+        // server has never seen joins the outbox (the pull
+        // above already merged what the server DID have).
+        if !acct.firstSyncDone {
+            for item in app.store.items where !acct.outbox.contains(item.id) {
+                acct.outbox.append(item.id)
+            }
+            acct.firstSyncDone = true
+        }
+        // Tombstone sweep: deletions no enqueue could see
+        // (trims inside the store) still reach the server.
+        // Acknowledged tombstones are skipped by their
+        // deletion time, so a re-delete re-sends.
+        for stone in app.store.tombstones where acct.ackedTombstones[stone.id] != stone.effectiveUpdatedAt {
+            if !acct.outbox.contains(stone.id) { acct.outbox.append(stone.id) }
+        }
+        saveStoredAccount(acct)
+        guard let batch = syncBatches(acct.outbox).first, !batch.isEmpty else {
+            finishCycle(.idle, synced: true)
+            return
+        }
+        preparePushBatch(batch, subject: subject) { [weak self] records in
+            guard let self else { return }
+            guard !records.isEmpty else {
+                // Every clip in the batch was skipped (its
+                // image upload failed): leave the outbox
+                // untouched and stop — the next trigger
+                // retries.
+                self.finishCycle(.offline)
+                return
+            }
+            self.sendPushBatch(records, subject: subject)
+        }
+    }
+
+    // Build the wire records for one outbox batch. The
+    // outbox holds ids; the store decides what an id
+    // currently means — a live clip pushes its record, a
+    // tombstoned id pushes a delete, an id that is neither
+    // (purged past retention) is simply dropped.
+    private func preparePushBatch(_ ids: [String], subject: String,
+                                  completion: @escaping ([SyncClipRecord]) -> Void) {
+        guard let app else { completion([]); return }
+        var records: [SyncClipRecord] = []
+        var index = 0
+        func step() {
+            if index >= ids.count { completion(records); return }
+            let id = ids[index]
+            index += 1
+            if let item = app.store.items.first(where: { $0.id == id }) {
+                if item.kind == "image" {
+                    prepareImageRecord(item) { ref in
+                        if let ref {
+                            records.append(syncRecord(from: item, image: ref, fileSize: nil,
+                                                      deviceID: app.store.deviceID, deleted: false))
+                        }
+                        step()
+                    }
+                } else {
+                    var fileSize: Int?
+                    if item.kind == "file", let path = item.filePath,
+                       let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                       let size = attrs[.size] as? NSNumber {
+                        fileSize = size.intValue
+                    }
+                    records.append(syncRecord(from: item, image: nil, fileSize: fileSize,
+                                              deviceID: app.store.deviceID, deleted: false))
+                    step()
+                }
+            } else if let stone = app.store.tombstones.first(where: { $0.id == id }) {
+                records.append(syncRecord(from: stone, image: nil, fileSize: nil,
+                                          deviceID: app.store.deviceID, deleted: true))
+                step()
+            } else {
+                var acct = workingAccount(for: subject)
+                acct.outbox.removeAll { $0 == id }
+                saveStoredAccount(acct)
+                step()
+            }
+        }
+        step()
+    }
+
+    private func sendPushBatch(_ records: [SyncClipRecord], subject: String) {
+        guard let url = URL(string: "\(Self.apiBase)/sync/push") else {
+            finishCycle(.offline)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(SyncPushRequest(clips: records))
+        apiCall(request) { [weak self] data, status in
+            guard let self, let app = self.app else { return }
+            guard self.cycleIsCurrent else { self.abortOrphanedCycle(); return }
+            if status == 401 { self.finishCycle(.signInExpired); return }
+            guard status == 200, let data,
+                  let response = try? JSONDecoder().decode(SyncPushResponse.self, from: data) else {
+                self.finishCycle(.offline)
+                return
+            }
+            var acct = self.workingAccount(for: subject)
+            var adopted = false
+            var answeredIDs = Set<String>()
+            for result in response.results {
+                answeredIDs.insert(result.id)
+                if let stone = app.store.tombstones.first(where: { $0.id == result.id }) {
+                    acct.ackedTombstones[result.id] = stone.effectiveUpdatedAt
+                }
+                if !result.applied, let current = result.current {
+                    // The server's stored version won: adopt
+                    // it wholesale, no local arbitration.
+                    self.adoptServerVersion(current)
+                    if current.deleted {
+                        acct.ackedTombstones[result.id] = current.updatedAt
+                    }
+                    adopted = true
+                }
+            }
+            // One drain pass for the whole batch (perf
+            // audit F9): every answered id leaves the
+            // outbox, exactly the set the per-result
+            // removeAll used to drain.
+            acct.outbox = syncOutboxAfterResults(acct.outbox, answeredIDs: answeredIDs)
+            self.saveStoredAccount(acct)
+            if adopted {
+                app.store.save()
+                self.noteCycleFeedChange()
+            }
+            if !acct.outbox.isEmpty, !response.results.isEmpty {
+                self.pushPhase(subject: subject)
+            } else if !acct.outbox.isEmpty {
+                // The server answered for none of the batch:
+                // stop rather than loop on it — the outbox
+                // keeps the ids and the next trigger retries.
+                self.finishCycle(.offline)
+            } else {
+                self.finishCycle(.idle, synced: true)
+            }
+        }
+    }
+
+    private func adoptServerVersion(_ record: SyncClipRecord) {
+        guard let app else { return }
+        if record.deleted {
+            app.store.applyRemoteDeletion(clipItem(from: record))
+            return
+        }
+        let incoming = clipItem(from: record)
+        if let idx = app.store.items.firstIndex(where: { $0.id == record.id }) {
+            var replacement = incoming
+            if record.kind == "image", let localName = app.store.items[idx].imageFile,
+               app.store.items[idx].remoteImageSHA256 == record.image?.sha256 {
+                replacement.imageFile = localName
+                replacement.contentHash = app.store.items[idx].contentHash
+            }
+            app.store.items[idx] = replacement
+        } else {
+            app.store.tombstones.removeAll { $0.id == record.id }
+            app.store.items.append(incoming)
+            app.store.items.sort { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                return a.createdAt > b.createdAt
+            }
+        }
+    }
+
+    // MARK: Image bytes — upload on push, lazy download on display
+
+    // The wire ref for one image clip, uploading its bytes
+    // first when the cloud doesn't have them. Completes nil
+    // when the bytes can't be put in the cloud right now —
+    // the clip is skipped this cycle and stays in the outbox.
+    private func prepareImageRecord(_ item: ClipItem, completion: @escaping (SyncImageRef?) -> Void) {
+        guard let app else { completion(nil); return }
+        // Pulled clip, bytes never landed here, never edited
+        // since: the cloud already holds them under this key.
+        if item.imageFile == nil, let sha = item.remoteImageSHA256, let key = item.remoteImageKey {
+            completion(SyncImageRef(file: key, sha256: sha, width: nil, height: nil))
+            return
+        }
+        guard let fileURL = app.store.imageURL(for: item) else { completion(nil); return }
+        DispatchQueue.global(qos: .utility).async {
+            let data = try? Data(contentsOf: fileURL)
+            DispatchQueue.main.async {
+                guard let data else { completion(nil); return }
+                let sha = sha256Hex(data)
+                let ext = ((item.imageFile ?? "") as NSString).pathExtension.lowercased()
+                let extOrPNG = ext.isEmpty ? "png" : ext
+                var dims: (Int, Int)?
+                if let name = item.imageFile, let size = app.imageDimensions(forFile: name) {
+                    dims = (Int(size.width), Int(size.height))
+                }
+                if item.remoteImageSHA256 == sha, let key = item.remoteImageKey {
+                    completion(SyncImageRef(file: key, sha256: sha, width: dims?.0, height: dims?.1))
+                    return
+                }
+                self.presign(sha256: sha, ext: extOrPNG, action: nil) { [weak self] response in
+                    guard let self, let response else { completion(nil); return }
+                    if response.exists {
+                        self.noteImageUploaded(itemID: item.id, sha256: sha, key: response.key)
+                        completion(SyncImageRef(file: response.key, sha256: sha, width: dims?.0, height: dims?.1))
+                    } else if let uploadUrl = response.uploadUrl {
+                        self.uploadBytes(data, to: uploadUrl, contentType: syncContentType(forExt: extOrPNG)) { [weak self] ok in
+                            guard let self else { completion(nil); return }
+                            if ok {
+                                self.noteImageUploaded(itemID: item.id, sha256: sha, key: response.key)
+                                completion(SyncImageRef(file: response.key, sha256: sha, width: dims?.0, height: dims?.1))
+                            } else {
+                                completion(nil)
+                            }
+                        }
+                    } else {
+                        completion(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    // Remember that a clip's bytes are in the cloud, so the
+    // next push of the same clip skips the upload. Not a
+    // mutation for LWW purposes — updatedAt stays put.
+    private func noteImageUploaded(itemID: String, sha256: String, key: String) {
+        guard let app, let idx = app.store.items.firstIndex(where: { $0.id == itemID }) else { return }
+        app.store.items[idx].remoteImageSHA256 = sha256
+        app.store.items[idx].remoteImageKey = key
+        app.store.save()
+    }
+
+    // Lazy download: a pulled image clip's card asks for its
+    // bytes the first time it renders without them. They land
+    // in the images folder under their hash (identical images
+    // share one file), the thumbnail cache picks them up on
+    // the next rebuild, and the clip's local dedupe hash is
+    // stamped so a re-copy of the same image dedupes as usual.
+    func fetchImageIfNeeded(_ item: ClipItem) {
+        guard let app, app.syncEnabled, app.auth.session != nil,
+              item.kind == "image",
+              let sha = item.remoteImageSHA256,
+              !imageFetchesInFlight.contains(item.id),
+              !imageFetchMisses.contains(item.id) else { return }
+        if let name = item.imageFile,
+           FileManager.default.fileExists(atPath: app.store.imagesDir.appendingPathComponent(name).path) {
+            return
+        }
+        imageFetchesInFlight.insert(item.id)
+        let ext = item.remoteImageKey.map { ($0 as NSString).pathExtension.lowercased() } ?? ""
+        presign(sha256: sha, ext: ext.isEmpty ? "png" : ext, action: "download") { [weak self] response in
+            guard let self else { return }
+            guard let response, response.exists, let downloadUrl = response.downloadUrl,
+                  let url = URL(string: downloadUrl) else {
+                self.imageFetchesInFlight.remove(item.id)
+                self.imageFetchMisses.insert(item.id)
+                return
+            }
+            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.imageFetchesInFlight.remove(item.id)
+                    guard let data, let app = self.app,
+                          let idx = app.store.items.firstIndex(where: { $0.id == item.id }) else { return }
+                    let name = "\(sha).\(ext.isEmpty ? "png" : ext)"
+                    let fileURL = app.store.imagesDir.appendingPathComponent(name)
+                    if !FileManager.default.fileExists(atPath: fileURL.path) {
+                        try? data.write(to: fileURL)
+                    }
+                    app.store.items[idx].imageFile = name
+                    app.store.items[idx].contentHash = fnvHash(data)
+                    app.store.save()
+                    app.refreshList()
+                }
+            }.resume()
+        }
+    }
+
+    // MARK: Transport
+
+    // One API call with the current ID token. On 401,
+    // exactly one forced refresh and one retry; a second
+    // 401 surfaces as-is and the caller reads it as an
+    // expired sign-in. statusCode 0 = no answer at all.
+    // Completions run on the main queue.
+    private func apiCall(_ request: URLRequest, completion: @escaping (Data?, Int) -> Void) {
+        guard let app else { completion(nil, 0); return }
+        app.auth.validIDToken(forceRefresh: false) { [weak self] token in
+            guard let self, let token else { completion(nil, 401); return }
+            self.attempt(request, token: token, isRetry: false, completion: completion)
+        }
+    }
+
+    private func attempt(_ request: URLRequest, token: String, isRetry: Bool,
+                         completion: @escaping (Data?, Int) -> Void) {
+        var request = request
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                guard let self else { completion(nil, 0); return }
+                if status == 401, !isRetry {
+                    self.app?.auth.validIDToken(forceRefresh: true) { [weak self] fresh in
+                        guard let self, let fresh else { completion(nil, 401); return }
+                        self.attempt(request, token: fresh, isRetry: true, completion: completion)
+                    }
+                } else {
+                    completion(data, status)
+                }
+            }
+        }.resume()
+    }
+
+    // The presign endpoint, both directions: upload (the
+    // default — mint a PUT URL, or learn the object already
+    // exists) and download (action: "download" — mint a GET
+    // URL for the caller's own copy). Nil = the call failed.
+    private func presign(sha256: String, ext: String, action: String?,
+                         completion: @escaping (SyncPresignResponse?) -> Void) {
+        guard let url = URL(string: "\(Self.apiBase)/uploads/presign") else {
+            completion(nil)
+            return
+        }
+        var body: [String: Any] = ["sha256": sha256]
+        if !ext.isEmpty { body["ext"] = ext }
+        if let action {
+            body["action"] = action
+        } else {
+            body["contentType"] = syncContentType(forExt: ext)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        apiCall(request) { data, status in
+            guard status == 200, let data,
+                  let response = try? JSONDecoder().decode(SyncPresignResponse.self, from: data) else {
+                completion(nil)
+                return
+            }
+            completion(response)
+        }
+    }
+
+    private func uploadBytes(_ data: Data, to urlString: String, contentType: String,
+                             completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: urlString) else { completion(false); return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        URLSession.shared.uploadTask(with: request, from: data) { _, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async { completion(status == 200) }
+        }.resume()
     }
 }
 
@@ -1876,6 +3361,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var pillTabs: PillTabsView!
     var boardPopup: NSPopUpButton!
     var appPopup: NSPopUpButton!
+    // The filter popups' contents as last built (perf audit
+    // F3): refreshList rebuilds a popup only when its names
+    // list differs from these, instead of on every refresh.
+    var lastBoardPopupNames: [String]?
+    var lastAppPopupNames: [String]?
     var recencyPopup: NSPopUpButton!
     var sortPopup: NSPopUpButton!
     var sortShell: ToolbarShell!
@@ -1926,10 +3416,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // Account + sync (v2.18.0): one AuthManager serves the
     // panel's Sync view and the Settings Account tab alike.
     // The sync toggle persists as ClipKeepSyncEnabled
-    // (default off); the engine itself arrives with ClipKeep
-    // Cloud — in this skeleton the toggle only records the
-    // user's intent, and the UI says so.
+    // (default off). The SyncEngine beside it runs the
+    // actual push/pull; it stays inert until the user is
+    // signed in with the toggle on.
     let auth = AuthManager()
+    let syncEngine = SyncEngine()
     var syncEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "ClipKeepSyncEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "ClipKeepSyncEnabled") }
@@ -2009,6 +3500,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var hotKeyRef: EventHotKeyRef?
     var stackHotKeyRef: EventHotKeyRef?
     var stackIDs: [String] = []   // Paste Stack queue, first = next out
+    // Perf audit F1: set when the feed's data changed while
+    // the panel was hidden and the rebuild was deferred; the
+    // next open consumes it. Starts dirty — nothing is built.
+    var feedDirty = true
+    // Perf audit F2: image copies are hashed (and TIFF-only
+    // copies transcoded) here instead of on the poll's run
+    // loop. Serial, so image captures complete in the order
+    // they were copied.
+    let imagePipeline = DispatchQueue(label: "io.starterdev.clipkeep.image-pipeline", qos: .userInitiated)
     var keyMonitor: Any?
 
     // Pill-tab order matches typeFilters. "link" is not a
@@ -2063,9 +3563,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             if !wasSignedIn, isSignedIn, panel != nil, panel.isVisible {
                 setSyncView(open: true)
             }
+            // A completed sign-in kicks the engine (it
+            // no-ops unless sync is on).
+            if !wasSignedIn, isSignedIn { syncEngine.syncNow() }
         }
         auth.onNotConfigured = { [weak self] in self?.showAccountsNotLiveAlert() }
-        auth.onDeleteUnavailable = { [weak self] in self?.showDeleteUnavailableAlert() }
+        auth.onDeleteFailed = { [weak self] message in self?.showDeleteFailedAlert(message) }
+        syncEngine.app = self
+        syncEngine.onStateChange = { [weak self] in
+            self?.refreshSyncView()
+            self?.refreshSettingsAccount()
+        }
         refreshSyncView()
         auth.refreshIfNeeded()
         checkForUpdate()
@@ -2093,21 +3601,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             self?.pollClipboard()
             self?.checkClipboardForOTPCode()
         }
+        // Let the system coalesce the poll wakeup with other
+        // work — half the interval, the most Timer asks for.
+        timer?.tolerance = 0.25
         // Fresh timestamps (v2.11.0): the cards' relative times
         // ("39 minutes ago") otherwise only change when the list
         // rebuilds for another reason. Once a minute, if the
-        // panel is open and key, rebuild with the scroll position
-        // preserved. The timer runs in the default run-loop mode,
-        // so it cannot fire while a menu is tracking or a modal
-        // is up; selection survives via selectedItemID.
+        // panel is open and key, update the labels in place
+        // (perf audit F4 — this used to be a full refreshList
+        // rebuild with scroll save/restore: a guaranteed hitch
+        // per minute of panel-open time). The timer runs in the
+        // default run-loop mode, so it cannot fire while a menu
+        // is tracking or a modal is up, and the label walk
+        // itself no-ops while the panel is hidden.
         timeRefreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            guard let self, self.panel != nil, self.panel.isVisible, self.panel.isKeyWindow,
-                  self.scrollView != nil else { return }
-            let origin = self.scrollView.contentView.bounds.origin
-            self.refreshList()
-            self.scrollView.contentView.scroll(to: origin)
-            self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+            guard let self, self.panel != nil, self.panel.isVisible, self.panel.isKeyWindow else { return }
+            self.refreshTimeLabels()
         }
+        timeRefreshTimer?.tolerance = 0.25
 
         // Open the panel on launch (v2.14.0, Femi's Nov 18
         // Loom): clicking ClipKeep in the Apps grid launched it
@@ -2164,37 +3675,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                    sourceApp: sourceName, sourceBundleID: sourceBundle,
                                    ocrText: nil, board: nil, contentHash: nil)
             store.insert(newItem)
+            noteSyncMutation(newItem.id)
             refreshList()
             noteCapture(newItem)
             return
         }
 
-        // Images — saved as PNG, then OCR'd so their text is searchable.
-        if let image = pb.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage,
-           let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let hash = fnvHash(png)
-            if store.items.first?.kind == "image" && store.items.first?.contentHash == hash { return }
-            let name = UUID().uuidString + ".png"
-            let url = store.imagesDir.appendingPathComponent(name)
-            if (try? png.write(to: url)) != nil {
-                let id = UUID().uuidString
-                let newItem = ClipItem(id: id, kind: "image", text: nil, imageFile: name,
-                                       createdAt: now, pinned: false, filePath: nil,
-                                       sourceApp: sourceName, sourceBundleID: sourceBundle,
-                                       ocrText: nil, board: nil, contentHash: hash)
-                store.insert(newItem)
-                refreshList()
-                noteCapture(newItem)
-                recognizeText(in: png) { [weak self] text in
-                    guard let self, let text,
-                          let idx = self.store.items.firstIndex(where: { $0.id == id }) else { return }
-                    self.store.items[idx].ocrText = text
-                    self.store.save()
-                    self.refreshList()
-                }
-            }
+        // Images — OCR'd so their text is searchable. The poll
+        // only snapshots the pasteboard's bytes, here on the
+        // poll thread (the pasteboard is never read anywhere
+        // else): which representation to capture from is
+        // imageCaptureFormat's call, and the heavy work —
+        // hashing, plus the TIFF→PNG transcode for copies
+        // that offered nothing already encoded — happens in
+        // captureImage, off this run loop (perf audit F2;
+        // both used to run right here, freezing the UI for
+        // the size of every copied image). The TIFF snapshot
+        // falls back to the NSImage route so the branch fires
+        // for exactly the pasteboards it always did.
+        let pngData = pb.data(forType: .png)
+        let jpegData = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg"))
+        let tiffData = pb.data(forType: .tiff)
+            ?? (pb.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage)?.tiffRepresentation
+        if let format = imageCaptureFormat(hasPNG: pngData != nil, hasJPEG: jpegData != nil, hasTIFF: tiffData != nil) {
+            let snapshot = format == "png" ? pngData! : (format == "jpg" ? jpegData! : tiffData!)
+            captureImage(snapshot: snapshot, format: format, capturedAt: now,
+                         sourceName: sourceName, sourceBundle: sourceBundle)
             return
         }
 
@@ -2209,6 +3715,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                    sourceApp: sourceName, sourceBundleID: sourceBundle,
                                    ocrText: nil, board: nil, contentHash: nil)
             store.insert(newItem)
+            noteSyncMutation(newItem.id)
             refreshList()
             noteCapture(newItem)
             return
@@ -2226,6 +3733,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                        sourceApp: sourceName, sourceBundleID: sourceBundle,
                                        ocrText: nil, board: nil, contentHash: nil)
                 store.insert(newItem)
+                noteSyncMutation(newItem.id)
                 refreshList()
                 noteCapture(newItem)
                 return
@@ -2236,10 +3744,101 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                    sourceApp: sourceName, sourceBundleID: sourceBundle,
                                    ocrText: nil, board: nil, contentHash: nil)
             store.insert(newItem)
+            noteSyncMutation(newItem.id)
             refreshList()
             enrichLinkIfNeeded(newItem)
             noteCapture(newItem)
         }
+    }
+
+    // Image capture, back half (perf audit F2): runs on the
+    // serial image pipeline, never on the poll's run loop.
+    // Encoded bytes are hashed as they are; a TIFF snapshot
+    // is transcoded to PNG first. A failed transcode drops
+    // the clip silently — no partial insert, nothing left
+    // in flight — exactly as the old synchronous failure
+    // behaved. The pasteboard itself is never touched here:
+    // everything works from the poll's snapshot.
+    private func captureImage(snapshot: Data, format: String, capturedAt: Double,
+                              sourceName: String?, sourceBundle: String?) {
+        imagePipeline.async {
+            let bytes: Data
+            let ext: String
+            if format == "tiff" {
+                guard let rep = NSBitmapImageRep(data: snapshot),
+                      let png = rep.representation(using: .png, properties: [:]) else { return }
+                bytes = png
+                ext = "png"
+            } else {
+                bytes = snapshot
+                ext = format
+            }
+            let hash = fnvHash(bytes)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishImageCapture(bytes: bytes, hash: hash, ext: ext,
+                                         capturedAt: capturedAt,
+                                         sourceName: sourceName, sourceBundle: sourceBundle)
+            }
+        }
+    }
+
+    // Image capture, front half: back on the main thread with
+    // the final bytes and their hash. Everything from here is
+    // the old poll-path code — the dedup check, the file
+    // write, the insert, the OCR kick-off — unchanged except
+    // that it lands a beat after the copy instead of inside
+    // the poll, and the clip carries its capture time, so
+    // insert() slots it below anything copied after it.
+    private func finishImageCapture(bytes: Data, hash: String, ext: String, capturedAt: Double,
+                                    sourceName: String?, sourceBundle: String?) {
+        if store.items.first?.kind == "image" && store.items.first?.contentHash == hash { return }
+        // OCR carry-over (the Nov 25 plan's rider): if these
+        // exact pixels already live in the store, their
+        // recognized text comes along with the fresh clip —
+        // searchable at once, and OCR never runs twice for
+        // the same image. (The insert below still removes
+        // the old twin, as always, when it isn't pinned or
+        // boarded; if its OCR hasn't landed yet the fresh
+        // clip simply runs its own.)
+        let carriedOCR = store.items.first(where: { $0.kind == "image" && $0.contentHash == hash })?.ocrText
+        let name = UUID().uuidString + "." + ext
+        let url = store.imagesDir.appendingPathComponent(name)
+        guard (try? bytes.write(to: url)) != nil else { return }
+        let id = UUID().uuidString
+        let newItem = ClipItem(id: id, kind: "image", text: nil, imageFile: name,
+                               createdAt: capturedAt, pinned: false, filePath: nil,
+                               sourceApp: sourceName, sourceBundleID: sourceBundle,
+                               ocrText: carriedOCR, board: nil, contentHash: hash)
+        store.insert(newItem)
+        noteSyncMutation(newItem.id)
+        refreshList()
+        noteCapture(newItem)
+        guard carriedOCR == nil else { return }
+        recognizeText(in: bytes) { [weak self] text in
+            guard let self, let text,
+                  let idx = self.store.items.firstIndex(where: { $0.id == id }) else { return }
+            self.store.items[idx].ocrText = text
+            // The recognized text is searchable from this
+            // moment (perf audit F3): rebuild the clip's
+            // cached haystack around it.
+            self.store.items[idx].refreshSearchHaystack()
+            // OCR arrival is a mutation like any
+            // other: stamp it, so sync's
+            // last-writer-wins ordering sees it.
+            self.store.touch(id: id)
+            self.store.save()
+            self.noteSyncMutation(id)
+            self.refreshList()
+        }
+    }
+
+    // Every local mutation files its clip id with the sync
+    // engine's outbox. The filing is unconditional (the
+    // engine drains it only when signed in with sync on);
+    // deletes file the id too — at drain time the store's
+    // tombstone for it is what gets pushed.
+    func noteSyncMutation(_ id: String) {
+        syncEngine.enqueue(id)
     }
 
     // Style D on the capture path (v2.14.0): a clip captured
@@ -2363,6 +3962,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func cardView(for item: ClipItem) -> NSView? {
         listStack?.arrangedSubviews.first { $0.identifier?.rawValue == item.id }
+    }
+
+    // A card's header time label, tagged at build time in
+    // rowView with timeLabelIdentifier.
+    func timeLabel(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.identifier?.rawValue == Self.timeLabelIdentifier.rawValue { return field }
+        for sub in view.subviews {
+            if let found = timeLabel(in: sub) { return found }
+        }
+        return nil
+    }
+
+    // Perf audit F4: refresh the visible cards' relative-time
+    // labels in place. The text comes from the very same
+    // relativeTimeString a rebuild would call, so the strings
+    // are identical by construction — only the delivery
+    // changed: no views are torn down and the scroll position
+    // is never disturbed. Cards carry their clip's id as
+    // their identifier; a card whose clip has left the store
+    // is skipped (the next rebuild removes it anyway). No-ops
+    // while the panel is hidden.
+    func refreshTimeLabels() {
+        guard panel != nil, panel.isVisible, listStack != nil else { return }
+        for card in listStack.arrangedSubviews {
+            guard let id = card.identifier?.rawValue,
+                  let item = store.items.first(where: { $0.id == id }),
+                  let label = timeLabel(in: card) else { continue }
+            let text = relativeTimeString(item.createdAt)
+            if label.stringValue != text { label.stringValue = text }
+        }
     }
 
     // Flashes the item's card if it is on screen; returns whether
@@ -2688,7 +4317,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             guard let self else { return }
             var title: String?
             var imageURL: URL?
-            if let data, let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+            // Perf audit F8: only the <head> meta is wanted,
+            // so the body is capped at 256 KB before it becomes
+            // a string — big pages no longer pay a full-page
+            // conversion + regex scan per copied link.
+            let body = data.map { cappedHTMLData($0) }
+            if let body, let html = String(data: body, encoding: .utf8) ?? String(data: body, encoding: .isoLatin1) {
                 title = self.metaContent(html, keys: ["og:title", "twitter:title"]) ?? self.pageTitle(html)
                 if let ref = self.metaContent(html, keys: ["og:image", "twitter:image"]) {
                     imageURL = URL(string: ref, relativeTo: url)?.absoluteURL
@@ -2724,7 +4358,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 if !cleaned.isEmpty { self.store.items[idx].linkTitle = cleaned }
             }
             if let imageFile { self.store.items[idx].linkImageFile = imageFile }
+            // The fetched title rides the wire: stamp the
+            // change and file it with the sync outbox.
+            self.store.touch(id: id)
             self.store.save()
+            self.noteSyncMutation(id)
             self.refreshList()
         }
     }
@@ -3248,6 +4886,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard newText != store.items[idx].text else { previewWindow?.orderOut(nil); return }
         let wasLink = isLinkItem(store.items[idx])
         store.items[idx].text = newText
+        // The edit replaces what search matches (perf audit
+        // F3): rebuild the haystack so the clip stops
+        // matching its old text and starts matching the new.
+        store.items[idx].refreshSearchHaystack()
         store.touch(id: id)
         if wasLink {
             // The URL may have changed — drop the fetched preview
@@ -3260,6 +4902,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             store.items[idx].linkChecked = nil
         }
         store.save()
+        noteSyncMutation(id)
         refreshList()
         if let updated = store.items.first(where: { $0.id == id }) { enrichLinkIfNeeded(updated) }
         previewWindow?.orderOut(nil)
@@ -3380,7 +5023,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshList()
     }
     @objc func menuDelete(_ sender: NSMenuItem) {
-        if let f = item(for: sender) { store.remove(f); store.save() }
+        if let f = item(for: sender) { store.remove(f); store.save(); noteSyncMutation(f.id) }
         refreshList()
     }
 
@@ -3393,6 +5036,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             return a.createdAt > b.createdAt
         }
         store.save()
+        noteSyncMutation(id)
         refreshList()
     }
 
@@ -4738,22 +6382,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         syncSignedInView.isHidden = identity == nil
         syncSignedOutView.isHidden = identity != nil
 
-        // Hero states for the skeleton: live sync doesn't
-        // exist yet, so the detail line says when it arrives
-        // instead of inventing a last-sync time.
+        // Hero states: auth errors first, then — signed in
+        // with sync on — the engine's own state, with the
+        // last-synced time in the detail line.
         let status: String
         let glyph: String
         let tint: NSColor
         var detail = "Sync launches with ClipKeep Cloud"
+        var syncNowEnabled = false
         if case .error(let message) = auth.state {
             status = "Error"
             detail = message
             glyph = "exclamationmark.triangle.fill"
             tint = .systemOrange
         } else if identity != nil && syncEnabled {
-            status = "Signed in"
-            glyph = "checkmark"
-            tint = .systemGreen
+            switch syncEngine.state {
+            case .syncing:
+                status = "Syncing…"
+                detail = "Talking to ClipKeep Cloud"
+                glyph = "arrow.triangle.2.circlepath"
+                tint = .systemBlue
+            case .offline:
+                status = "Offline"
+                detail = lastSyncDetail(prefix: "Will retry when you're back online")
+                glyph = "wifi.slash"
+                tint = .systemOrange
+            case .signInExpired:
+                status = "Sign-in expired"
+                detail = "Sign in again to resume sync"
+                glyph = "exclamationmark.triangle.fill"
+                tint = .systemOrange
+            case .idle:
+                status = "Up to date"
+                detail = lastSyncDetail(prefix: nil)
+                glyph = "checkmark"
+                tint = .systemGreen
+            }
+            syncNowEnabled = syncEngine.state != .syncing
         } else {
             status = "Sync off"
             glyph = "pause.fill"
@@ -4765,9 +6430,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         heroGlyphView.contentTintColor = tint
         heroRingView.layer?.borderColor = tint.cgColor
         heroToggle.state = syncEnabled ? .on : .off
-        // Sync Now stays disabled until the engine exists —
-        // an enabled button that does nothing would be a lie.
-        heroSyncNowButton.isEnabled = false
+        heroSyncNowButton.isEnabled = syncNowEnabled
 
         // The Devices card dot mirrors the avatar dot's
         // state (v2.18.1) — painted once at build, it read
@@ -4935,9 +6598,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         sender.state = syncEnabled ? .on : .off
     }
 
+    // The last-synced line for the Sync view + Settings,
+    // from the engine's per-account record.
+    func lastSyncDetail(prefix: String?) -> String {
+        guard let last = syncEngine.displayLastSyncAt else {
+            return prefix ?? "Not synced yet on this Mac"
+        }
+        let when = relativeTimeString(last)
+        return prefix.map { "\($0) · Last synced \(when)" } ?? "Last synced \(when)"
+    }
+
     @objc func syncNowClicked() {
-        // Disabled in the skeleton (see refreshSyncView) —
-        // the engine wires this when ClipKeep Cloud lands.
+        syncEngine.syncNow()
     }
 
     // Turning sync on while signed out prompts sign-in: the
@@ -4958,6 +6630,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             return
         }
         syncEnabled = on
+        if on { syncEngine.syncNow() }
         refreshSyncView()
         refreshSettingsAccount()
     }
@@ -5070,6 +6743,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     @objc func signOutClicked() {
+        // The engine's account record survives sign-out
+        // on purpose — mutations made while signed out
+        // are filed against it for the next sign-in —
+        // but whatever bookkeeping is still in memory
+        // reaches disk first, so a quit inside the
+        // persist debounce window loses nothing.
+        syncEngine.persistCachedAccount()
         auth.signOut()
     }
 
@@ -5082,7 +6762,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         alert.addButton(withTitle: "Delete Account")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        auth.deleteAccount()
+        auth.deleteAccount { [weak self] subject in
+            guard let self else { return }
+            // The server has wiped the account; finish the
+            // local half that lives outside AuthManager.
+            // The engine's record for the account goes, so
+            // no watermark or outbox survives it, and the
+            // sync toggle turns off — a deleted account
+            // must not leave sync armed for whoever signs
+            // in next. AuthManager already cleared the
+            // session and landed on signed-out, so the
+            // refreshes just paint the final state.
+            syncEngine.resetAccountState(for: subject)
+            syncEnabled = false
+            refreshSyncView()
+            refreshSettingsAccount()
+        }
     }
 
     func showAccountsNotLiveAlert() {
@@ -5094,11 +6789,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         alert.runModal()
     }
 
-    func showDeleteUnavailableAlert() {
+    func showDeleteFailedAlert(_ message: String) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Account deletion isn't available yet"
-        alert.informativeText = "Account deletion will be enabled when sync launches."
+        alert.messageText = "Your account was not deleted"
+        alert.informativeText = message
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
@@ -5125,6 +6820,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func rebuildBoardPopup() {
         guard boardPopup != nil else { return }
+        // Perf audit F3: rebuild only when the contents —
+        // boardPopupNames' list — changed since the last
+        // build; the old code destroyed and rebuilt the
+        // menu on every refresh. Skipping is safe for the
+        // selection: the selection IS the filter (boardFilter
+        // reads this popup), so an untouched menu keeps the
+        // filter exactly as the user left it, and any change
+        // that could strand the selection — a board renamed,
+        // deleted, or first filed under — changes the list
+        // and rebuilds. On the rebuilds that do happen, the
+        // active filter is re-selected below, as before.
+        let names = boardPopupNames(boards: store.boards, itemBoards: store.items.map { $0.board })
+        guard names != lastBoardPopupNames else { return }
+        lastBoardPopupNames = names
         let current = boardFilter
         boardPopup.removeAllItems()
         let allItem = NSMenuItem(title: "All boards", action: nil, keyEquivalent: "")
@@ -5133,10 +6842,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let pinnedItem = NSMenuItem(title: "Pinned", action: nil, keyEquivalent: "")
         pinnedItem.representedObject = "__pinned"
         boardPopup.menu?.addItem(pinnedItem)
-        var names = store.boards
-        for item in store.items {
-            if let b = item.board, !names.contains(b) { names.append(b) }
-        }
         for name in names {
             let menuItem = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             menuItem.representedObject = name
@@ -5151,12 +6856,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func rebuildAppPopup() {
         guard appPopup != nil else { return }
+        // Perf audit F3: same change-only rule as the board
+        // popup — the change signal is the SET of source
+        // apps (appPopupNames' sorted list), so a first clip
+        // from a new app rebuilds on the next refresh, while
+        // edits that leave the set alone never touch the
+        // menu. Selection handling mirrors rebuildBoardPopup.
+        let apps = appPopupNames(sourceApps: store.items.map { $0.sourceApp })
+        guard apps != lastAppPopupNames else { return }
+        lastAppPopupNames = apps
         let current = appFilter
         appPopup.removeAllItems()
         let allItem = NSMenuItem(title: "All apps", action: nil, keyEquivalent: "")
         allItem.representedObject = nil as String?
         appPopup.menu?.addItem(allItem)
-        let apps = Set(store.items.compactMap { $0.sourceApp }).sorted()
         for name in apps {
             let mi = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             mi.representedObject = name
@@ -5191,8 +6904,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return (false, h * 60, l)
     }
 
-    // How many clips a type tab holds across the whole history
-    // (the pill badges; also the empty-state "in this tab" count).
+    // How many clips a type tab holds across the whole history.
+    // The pill badges get all six counts from pillTypeCounts'
+    // single pass (perf audit F3); this per-type form remains
+    // for the empty state's one "in this tab" count.
     func countForType(_ type: String) -> Int {
         switch type {
         case "link": return store.items.filter { isLinkItem($0) }.count
@@ -5220,8 +6935,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             if let app = appFilter, item.sourceApp != app { return false }
             if let cutoff = recencyCutoff, item.createdAt < cutoff { return false }
             if !q.isEmpty {
-                let haystacks = [item.text, item.ocrText, item.sourceApp, item.filePath]
-                if !haystacks.contains(where: { ($0 ?? "").lowercased().contains(q) }) { return false }
+                // The cached per-item haystack (perf audit
+                // F3): the same four fields the uncached code
+                // lowercased here on every rebuild, prepared
+                // once when the clip's content last changed.
+                // The ?? fallback derives it on the spot from
+                // the same fields — identical results either
+                // way; the cache only decides who pays for
+                // the lowercasing, and how often.
+                let haystack = item.searchHaystack
+                    ?? makeSearchHaystack(text: item.text, ocrText: item.ocrText,
+                                          sourceApp: item.sourceApp, filePath: item.filePath)
+                if !searchHaystackMatches(haystack, query: q) { return false }
             }
             return true
         }
@@ -5266,12 +6991,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         scrollFade.isHidden = !overflowing || atEnd
     }
 
-    func refreshList() {
+    func refreshList(panelShowing: Bool = false) {
         guard listStack != nil else { return }
+        // Drop stack entries whose clips are gone. The Paste
+        // Stack is app state, not feed UI — the ⌃⌥⌘V hotkey
+        // drains it while the panel is hidden — so the prune
+        // stays ahead of the visibility gate below. Everything
+        // after the gate is panel view work.
+        stackIDs = stackIDs.filter { id in store.items.contains { $0.id == id } }
+        // Perf audit F1: never rebuild an invisible feed. A
+        // hidden call marks the feed dirty and returns; the
+        // rebuild runs when the panel next opens (togglePanel
+        // passes panelShowing, and even then only when dirty).
+        // While the panel is visible — the Sync view included,
+        // it is a mode of this same window — every call
+        // rebuilds, byte-for-byte the old behaviour.
+        let panelVisible = panel != nil && panel.isVisible
+        guard feedShouldRebuild(panelVisible: panelVisible, panelShowing: panelShowing, dirty: feedDirty) else {
+            feedDirty = true
+            return
+        }
         rebuildBoardPopup()
         rebuildAppPopup()
-        // Drop stack entries whose clips are gone.
-        stackIDs = stackIDs.filter { id in store.items.contains { $0.id == id } }
         stackBar.isHidden = stackIDs.isEmpty
         if stackBarTopConstraint != nil {
             // v2.15.4: an empty stack also collapses the bar's
@@ -5286,11 +7027,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if sortShell != nil {
             sortShell.isHidden = (pillTabs?.selectedType ?? "all") != "color"
         }
-        // Live counts on the pill badges.
+        // Live counts on the pill badges — one pass over
+        // the store for all six tabs (perf audit F3);
+        // countForType's per-tab passes survive only for
+        // the empty state's single "in this tab" count.
         if pillTabs != nil {
-            var counts: [String: Int] = [:]
-            for t in typeFilters { counts[t] = countForType(t) }
-            pillTabs.setCounts(counts)
+            pillTabs.setCounts(pillTypeCounts(for: store.items))
         }
 
         for view in listStack.arrangedSubviews { listStack.removeArrangedSubview(view); view.removeFromSuperview() }
@@ -5381,6 +7123,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // sort shell, empty state) must not resurrect the
         // feed underneath it.
         if syncOpen { applySyncBodyVisibility() }
+        feedDirty = false
     }
 
     // Deterministic height for a wrapping card label (v2.15.5).
@@ -5458,6 +7201,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     // MARK: Paste-style cards
 
+    /// Identifier tagging each card's header time label, so
+    /// the 60-second refresh (perf audit F4) can find the
+    /// labels and update them in place instead of rebuilding
+    /// the whole feed to move "39 minutes ago" one minute on.
+    static let timeLabelIdentifier = NSUserInterfaceItemIdentifier("clipTimeLabel")
+
     static let relativeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
@@ -5469,12 +7218,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     func isLinkItem(_ item: ClipItem) -> Bool {
-        guard item.kind == "text", let raw = item.text else { return false }
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.contains(" "), !t.contains("\n"),
-              let url = URL(string: t), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https", url.host != nil else { return false }
-        return true
+        clipIsLink(kind: item.kind, text: item.text)
     }
 
     func bandColor(for item: ClipItem) -> NSColor {
@@ -5531,31 +7275,57 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return icon
     }
 
-    // MARK: Card thumbnails (v2.12.0 lag fix)
+    // MARK: Card thumbnails (v2.12.0 lag fix; perf audit F5)
     //
     // Card surfaces used to decode the full-size image file on
     // every rebuild — NSImage(contentsOf:) in rowView, and again
     // in footerText just to read the dimensions. With an
     // image-heavy history, every panel open and every click paid
-    // several full screenshot decodes. Now each file is decoded
-    // once, downsampled to card size (552px ≈ 276pt at 2x), and
-    // cached; dimensions come from the image source's properties
-    // without decoding pixels at all. Image files are write-once
-    // with UUID names, so a name-keyed cache can't go stale.
-    // Full originals are still used where fidelity matters:
-    // pasteboard writes and the Preview window.
-    var thumbnailCache: [String: NSImage] = [:]
+    // several full screenshot decodes. Since v2.12.0 each file is
+    // decoded once, downsampled to card size (552px ≈ 276pt at
+    // 2x), and cached; dimensions come from the image source's
+    // properties without decoding pixels at all. Image files are
+    // write-once with UUID names, so a name-keyed cache can't go
+    // stale. Full originals are still used where fidelity
+    // matters: pasteboard writes and the Preview window.
+    //
+    // F5 (Nov 28, 2026): the cache is now an NSCache charged by
+    // decoded bytes (thumbnailCacheBudgetBytes) instead of a
+    // dictionary that wiped itself entirely at 300 entries —
+    // eviction is gradual and system-managed, so no rebuild
+    // re-decodes every visible image card at once. And a cache
+    // miss no longer decodes on the caller's thread: the decode
+    // runs on thumbnailQueue and the image is set into the card
+    // when it lands (bindThumbnail), so a first paint over an
+    // image-heavy history shows the empty tile for a beat
+    // instead of blocking the panel.
+    var thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = thumbnailCacheBudgetBytes
+        return cache
+    }()
     var imageDimsCache: [String: NSSize] = [:]
+    private let thumbnailQueue = DispatchQueue(label: "io.starterdev.clipkeep.thumbnails",
+                                               qos: .userInitiated, attributes: .concurrent)
+    private var thumbnailLoads = ThumbnailLoadBookkeeping()
+    // File name -> completions waiting for that file's decode
+    // to land. Main thread only, like thumbnailLoads.
+    private var thumbnailWaiters: [String: [(NSImage) -> Void]] = [:]
 
-    func cardThumbnail(forFile name: String) -> NSImage? {
-        if let cached = thumbnailCache[name] { return cached }
-        let url = store.imagesDir.appendingPathComponent(name)
+    // The decode itself, unchanged from the pre-F5
+    // cardThumbnail: source properties for the dimensions, a
+    // 552px CGImageSource thumbnail for the pixels, and a
+    // plain NSImage read as the fallback. Touches no app
+    // state, so it can run on thumbnailQueue; the caller
+    // files the results into the caches on the main thread.
+    private static func decodeThumbnailFile(at url: URL) -> (image: NSImage?, dims: NSSize?) {
+        var dims: NSSize?
         var result: NSImage?
         if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
             if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
                let w = props[kCGImagePropertyPixelWidth] as? Int,
                let h = props[kCGImagePropertyPixelHeight] as? Int {
-                imageDimsCache[name] = NSSize(width: w, height: h)
+                dims = NSSize(width: w, height: h)
             }
             if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -5566,17 +7336,82 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             }
         }
         if result == nil { result = NSImage(contentsOf: url) }
-        if let result {
-            if thumbnailCache.count > 300 { thumbnailCache.removeAll() }
-            thumbnailCache[name] = result
+        return (result, dims)
+    }
+
+    // The NSCache cost of a decoded thumbnail: its pixel
+    // size × 4 (thumbnailByteCost). The representation's
+    // pixels are the decoded size; an image with no
+    // representation falls back to its point size.
+    private func thumbnailCost(of image: NSImage) -> Int {
+        if let rep = image.representations.first {
+            return thumbnailByteCost(width: rep.pixelsWide, height: rep.pixelsHigh)
         }
-        return result
+        return thumbnailByteCost(width: Int(image.size.width), height: Int(image.size.height))
+    }
+
+    // Points iv at the thumbnail for name. On a cache hit the
+    // image is set synchronously and returned, exactly as the
+    // old cardThumbnail behaved. On a miss the view keeps the
+    // empty tile it already shows for a not-yet-available
+    // image, a background decode starts (or joins the one in
+    // flight for the same file), and when it lands the image
+    // is set — but only if iv is still tagged for this file:
+    // the view is tagged with the file name it was built for
+    // (the F4 card-identifier pattern), and cards are torn
+    // down and rebuilt constantly, so a late decode must
+    // never paint into a card that has moved on to another
+    // clip. onLoad fires (main thread) when the image is set
+    // late, so a caller can add image-dependent extras at the
+    // moment the picture appears; on a hit the caller already
+    // has the image from the return value.
+    @discardableResult
+    func bindThumbnail(forFile name: String, to iv: NSImageView,
+                       onLoad: ((NSImage) -> Void)? = nil) -> NSImage? {
+        if let cached = thumbnailCache.object(forKey: name as NSString) {
+            iv.image = cached
+            return cached
+        }
+        iv.identifier = NSUserInterfaceItemIdentifier(name)
+        thumbnailWaiters[name, default: []].append { [weak iv] img in
+            guard let iv, iv.identifier?.rawValue == name else { return }
+            iv.image = img
+            onLoad?(img)
+        }
+        guard thumbnailLoads.begin(name) else { return nil }
+        let url = store.imagesDir.appendingPathComponent(name)
+        thumbnailQueue.async { [weak self] in
+            let decoded = Self.decodeThumbnailFile(at: url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.thumbnailLoads.finish(name)
+                let waiters = self.thumbnailWaiters.removeValue(forKey: name) ?? []
+                if let dims = decoded.dims { self.imageDimsCache[name] = dims }
+                guard let image = decoded.image else { return }
+                self.thumbnailCache.setObject(image, forKey: name as NSString,
+                                              cost: self.thumbnailCost(of: image))
+                for waiter in waiters { waiter(image) }
+            }
+        }
+        return nil
     }
 
     func imageDimensions(forFile name: String) -> NSSize? {
         if let cached = imageDimsCache[name] { return cached }
-        _ = cardThumbnail(forFile: name)
-        return imageDimsCache[name]
+        // Properties only: reading the header never decodes
+        // pixels, so this stays on the caller's thread — F5
+        // moved the pixel decode off it, not this. (Pre-F5
+        // this rode in on cardThumbnail's decode; the answer
+        // is the same, since the old code also took the
+        // dimensions from these properties and nothing else.)
+        let url = store.imagesDir.appendingPathComponent(name)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let size = NSSize(width: w, height: h)
+        imageDimsCache[name] = size
+        return size
     }
 
     func footerText(for item: ClipItem) -> String {
@@ -5588,7 +7423,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         switch item.kind {
         case "image":
             if let name = item.imageFile, let dims = imageDimensions(forFile: name) {
-                return "PNG · \(Int(dims.width)) × \(Int(dims.height))"
+                // The label names the stored bytes' real
+                // format (perf audit F2: JPEG copies now stay
+                // JPEG instead of being transcoded to PNG).
+                let format = (name as NSString).pathExtension.uppercased()
+                return "\(format.isEmpty ? "PNG" : format) · \(Int(dims.width)) × \(Int(dims.height))"
             }
             return "Image"
         case "file":
@@ -5724,6 +7563,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         header.addSubview(typeText)
 
         let timeText = NSTextField(labelWithString: relativeTimeString(item.createdAt))
+        timeText.identifier = Self.timeLabelIdentifier
         timeText.font = NSFont.systemFont(ofSize: 10.5)
         timeText.textColor = onBand.withAlphaComponent(0.85)
         timeText.translatesAutoresizingMaskIntoConstraints = false
@@ -5816,8 +7656,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         switch item.kind {
         case "image":
             let iv = NSImageView()
-            if let name = item.imageFile, let img = cardThumbnail(forFile: name) {
-                iv.image = img
+            // OCR text no longer prints on the card — the wrapping
+            // label grew to the full text and swamped it. The card
+            // shows a "Contains text" chip + one-line teaser; the
+            // full text lives in Preview. No text → dimensions.
+            // (Computed up here because the thumbnail binding
+            // below needs to know whether a dimensions line is
+            // due when its decode lands.)
+            let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var loadedThumb: NSImage?
+            if let name = item.imageFile {
+                // Perf audit F5: a cache miss no longer decodes
+                // on this thread — the tile below stays empty
+                // for a beat and bindThumbnail sets the image
+                // when the background decode lands. The
+                // dimensions line is image-dependent, so it is
+                // added whenever the picture is: now, on a
+                // cache hit (the flow below), or at landing
+                // time on a miss (this onLoad).
+                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv, weak body] img in
+                    guard ocrText.isEmpty, let iv, let body,
+                          let idx = body.arrangedSubviews.firstIndex(of: iv),
+                          let label = thumbnailDimsLabel(for: img) else { return }
+                    body.insertArrangedSubview(label, at: idx + 1)
+                }
+            }
+            // A pulled image clip whose bytes aren't local
+            // yet renders as the empty tile above; rendering
+            // it is what asks the engine to fetch them.
+            if item.imageFile == nil {
+                syncEngine.fetchImageIfNeeded(item)
             }
             iv.imageScaling = .scaleProportionallyUpOrDown
             iv.wantsLayer = true
@@ -5828,11 +7696,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             iv.heightAnchor.constraint(equalToConstant: 150).isActive = true
             body.addArrangedSubview(iv)
             fullWidth(iv)
-            // OCR text no longer prints on the card — the wrapping
-            // label grew to the full text and swamped it. The card
-            // shows a "Contains text" chip + one-line teaser; the
-            // full text lives in Preview. No text → dimensions.
-            let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !ocrText.isEmpty {
                 let metaRow = NSStackView()
                 metaRow.orientation = .horizontal
@@ -5863,11 +7726,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 metaRow.addArrangedSubview(teaser)
                 body.addArrangedSubview(metaRow)
                 fullWidth(metaRow)
-            } else if let img = iv.image, let rep = img.representations.first {
-                let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
-                dims.font = NSFont.systemFont(ofSize: 11)
-                dims.textColor = .secondaryLabelColor
-                body.addArrangedSubview(dims)
+            } else if let img = loadedThumb, let label = thumbnailDimsLabel(for: img) {
+                body.addArrangedSubview(label)
             }
         case "file":
             let row = NSStackView()
@@ -5917,7 +7777,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 enrichLinkIfNeeded(item)
                 if let name = item.linkImageFile {
                     let iv = NSImageView()
-                    iv.image = cardThumbnail(forFile: name)
+                    // Perf audit F5: sets the image now on a
+                    // cache hit, or when the background decode
+                    // lands on a miss (the tile shows its empty
+                    // state meanwhile, as it always has for an
+                    // image that isn't available yet).
+                    bindThumbnail(forFile: name, to: iv)
                     iv.imageScaling = .scaleProportionallyUpOrDown
                     iv.wantsLayer = true
                     iv.layer?.cornerRadius = 8
@@ -6167,6 +8032,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         store.items[idx].board = sender.representedObject as? String
         store.touch(id: found.id)
         store.save()
+        noteSyncMutation(found.id)
         refreshList()
     }
 
@@ -6191,6 +8057,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             store.items[idx].board = name
             store.touch(id: found.id)
             store.save()
+            noteSyncMutation(found.id)
         }
         refreshList()
     }
@@ -6216,6 +8083,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let found = item(for: sender) else { return }
         store.remove(found)
         store.save()
+        noteSyncMutation(found.id)
         refreshList()
     }
 
@@ -6232,6 +8100,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if panel.isVisible { panel.makeKeyAndOrderFront(nil) }
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         store.clearHistory()
+        // The clear tombstoned everything it removed: file
+        // them all with the outbox so the deletions sync.
+        for stone in store.tombstones { noteSyncMutation(stone.id) }
         refreshList()
     }
 
@@ -7010,7 +8881,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func syncStatusText() -> String {
         if case .error(let message) = auth.state { return "Error — \(message)" }
         guard auth.session != nil else { return "Not signed in" }
-        return syncEnabled ? "Signed in — sync launches with ClipKeep Cloud" : "Signed in — sync off"
+        guard syncEnabled else { return "Signed in — sync off" }
+        switch syncEngine.state {
+        case .syncing: return "Syncing…"
+        case .offline: return "Offline — will retry"
+        case .signInExpired: return "Sign-in expired — sign in again to resume sync"
+        case .idle:
+            if let last = syncEngine.displayLastSyncAt {
+                return "Up to date — last synced \(relativeTimeString(last))"
+            }
+            return "Signed in — not synced yet"
+        }
     }
 
     @objc func settingsSyncToggled(_ sender: NSButton) {
@@ -7084,6 +8965,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     @objc func purgeOlderClips() {
         let days = store.retentionDays
         let removed = store.purgePastRetention()
+        if removed > 0 {
+            for stone in store.tombstones { noteSyncMutation(stone.id) }
+        }
         refreshList()
         syncSettingsControls()
         // The readout reports the outcome, so the click never
@@ -7119,9 +9003,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     // Flush any debounced history save before the process goes
     // (v2.12.0) — quitting inside the 0.25s window, including
-    // the updater's swap-and-relaunch, must lose nothing.
+    // the updater's swap-and-relaunch, must lose nothing. The
+    // sync engine's debounced state persist (F6) flushes on
+    // the same principle.
     func applicationWillTerminate(_ notification: Notification) {
         store.saveNow()
+        syncEngine.persistCachedAccount()
     }
 
     // MARK: Panel toggle + hotkeys
@@ -7175,7 +9062,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // the Sync view is a mode, not a place the panel
             // remembers being in.
             if syncOpen { setSyncView(open: false) }
-            refreshList()
+            // Perf audit F1: the panel is not on screen yet at
+            // this call, so say it is showing — the gate then
+            // rebuilds only if the feed went dirty while hidden.
+            refreshList(panelShowing: true)
             applyFixedPanelFrame()
             panel.makeKeyAndOrderFront(nil)
             // Stage Manager can clamp the frame as the panel
@@ -7217,6 +9107,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // monitor, and ⌘F focuses the field explicitly.
             panel.makeFirstResponder(scrollView)
             playIntroIfNeeded()
+            // Opening the panel is a sync trigger when the
+            // last cycle is stale (the engine decides).
+            syncEngine.notePanelOpened()
         }
     }
 

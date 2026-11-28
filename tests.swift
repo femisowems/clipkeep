@@ -158,6 +158,28 @@ struct ClipKeepTests {
         checkEqual("store: a pinned copy survives a later duplicate",
                    store.items.filter { $0.text == "first" }.count, 2)
 
+        // Insert position (perf audit F2): a clip takes the
+        // slot its createdAt earns, so a capture that finished
+        // processing late (an image off the transcode queue)
+        // lands below copies made after it — while equal
+        // timestamps still stack on top, as the checks above
+        // rely on. Distinct texts, so dedupe stays out of it.
+        func timedItem(_ id: String, _ at: Double) -> ClipItem {
+            ClipItem(id: id, kind: "text", text: id, imageFile: nil, createdAt: at,
+                     pinned: false, filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        store.insert(timedItem("newer", 2))
+        store.insert(timedItem("older", 0.5))
+        checkEqual("store: a late-finishing capture lands below newer copies",
+                   store.items.first?.id, "newer")
+        check("store: the older capture sits beneath the newer one",
+              (store.items.firstIndex { $0.id == "older" } ?? -1)
+                  > (store.items.firstIndex { $0.id == "newer" } ?? -1))
+        store.insert(timedItem("tie", 2))
+        checkEqual("store: equal timestamps still land on top",
+                   store.items.first?.id, "tie")
+
         store.saveNow()
         let reloaded = ClipStore()
         checkEqual("store: save/load round trip",
@@ -335,6 +357,421 @@ struct ClipKeepTests {
         checkEqual("otp: clipboard code, nil is not a code",
                    otpCodeFromClipboard(nil), nil)
 
+        // Sync engine — the wire mapping both directions,
+        // the LWW acceptance rule, watermark advancement and
+        // outbox batching. The wire shape was verified live
+        // against the deployed API (Nov 25–27, 2026); these
+        // pin the client half of that contract.
+        func localClip(id: String = "s1", kind: String = "text", text: String? = "hello") -> ClipItem {
+            ClipItem(id: id, kind: kind, text: text, imageFile: nil, createdAt: 400,
+                     pinned: false, filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        func wireRecord(id: String = "w1", kind: String = "text", text: String? = "hello",
+                        linkTitle: String? = nil, updatedAt: Double = 500,
+                        device: String = "dev-b") -> SyncClipRecord {
+            SyncClipRecord(schema: 1, id: id, kind: kind, text: text, linkTitle: linkTitle,
+                           image: nil, ocrText: nil, file: nil, sourceApp: nil, sourceId: nil,
+                           createdAt: 400, updatedAt: updatedAt, pinned: false, board: nil,
+                           origin: SyncOrigin(deviceId: device, platform: "mac"),
+                           deleted: false, rev: 7, serverUpdatedAt: 600)
+        }
+
+        // Mapping out: local clip → wire record.
+        var outClip = localClip()
+        outClip.pinned = true
+        outClip.board = "B"
+        outClip.sourceApp = "Safari"
+        outClip.sourceBundleID = "com.apple.Safari"
+        let outRecord = syncRecord(from: outClip, image: nil, fileSize: nil,
+                                   deviceID: "this-mac", deleted: false)
+        checkEqual("sync out: plain text stays text", outRecord.kind, "text")
+        check("sync out: core fields carried",
+              outRecord.text == "hello" && outRecord.createdAt == 400
+                  && outRecord.pinned && outRecord.board == "B")
+        check("sync out: source app + bundle id carried",
+              outRecord.sourceApp == "Safari" && outRecord.sourceId == "com.apple.Safari")
+        checkEqual("sync out: unstamped updatedAt falls back to createdAt", outRecord.updatedAt, 400)
+        check("sync out: origin falls back to this device",
+              outRecord.origin.deviceId == "this-mac" && outRecord.origin.platform == "mac")
+        var stampedClip = localClip(id: "s2")
+        stampedClip.originDevice = "other-mac"
+        checkEqual("sync out: a stamped origin wins over the fallback",
+                   syncRecord(from: stampedClip, image: nil, fileSize: nil,
+                              deviceID: "this-mac", deleted: false).origin.deviceId,
+                   "other-mac")
+        check("sync out: outgoing records never carry a rev", outRecord.rev == nil)
+        let linkRecord = syncRecord(from: localClip(kind: "text", text: "https://example.com/page"),
+                                    image: nil, fileSize: nil, deviceID: "this-mac", deleted: false)
+        checkEqual("sync out: a URL text clip becomes kind link", linkRecord.kind, "link")
+        checkEqual("sync out: the link URL rides in text", linkRecord.text, "https://example.com/page")
+        let colourRecord = syncRecord(from: localClip(kind: "color", text: "#FF8000"),
+                                      image: nil, fileSize: nil, deviceID: "this-mac", deleted: false)
+        check("sync out: colour clips carry their hex in text",
+              colourRecord.kind == "color" && colourRecord.text == "#FF8000")
+        var fileClip = localClip(kind: "file", text: nil)
+        fileClip.filePath = "/tmp/report.pdf"
+        let fileRecord = syncRecord(from: fileClip, image: nil, fileSize: 1234,
+                                    deviceID: "this-mac", deleted: false)
+        check("sync out: file clips sync metadata only",
+              fileRecord.file?.name == "report.pdf" && fileRecord.file?.size == 1234
+                  && fileRecord.file?.bytesSynced == false)
+        let imageRef = SyncImageRef(file: "users/u/images/ab/aabb.png", sha256: "aabb", width: 10, height: 20)
+        let imageRecord = syncRecord(from: localClip(kind: "image", text: nil), image: imageRef,
+                                     fileSize: nil, deviceID: "this-mac", deleted: false)
+        check("sync out: image clips carry the cloud ref",
+              imageRecord.image?.file == "users/u/images/ab/aabb.png" && imageRecord.image?.sha256 == "aabb")
+        check("sync out: a tombstone record is marked deleted",
+              syncRecord(from: localClip(), image: nil, fileSize: nil,
+                         deviceID: "this-mac", deleted: true).deleted)
+
+        // The encoded push body: no rev key on the wire.
+        let pushData = try! JSONEncoder().encode(SyncPushRequest(clips: [outRecord]))
+        let pushObj = (try! JSONSerialization.jsonObject(with: pushData)) as? [String: Any]
+        let pushedClip = (pushObj?["clips"] as? [[String: Any]])?.first
+        check("sync wire: encoded clips omit rev", pushedClip?["rev"] == nil)
+        checkEqual("sync wire: encoded clip kind", pushedClip?["kind"] as? String, "text")
+
+        // Mapping in: wire record → local clip.
+        let pulledLink = clipItem(from: wireRecord(kind: "link", text: "https://example.com/page",
+                                                   linkTitle: "Example"))
+        checkEqual("sync in: a link record lands as a text clip", pulledLink.kind, "text")
+        check("sync in: a pulled link re-derives as a link",
+              clipIsLink(kind: pulledLink.kind, text: pulledLink.text))
+        checkEqual("sync in: the link title lands", pulledLink.linkTitle, "Example")
+        var pulledImageRecord = wireRecord(kind: "image", text: nil)
+        pulledImageRecord.image = imageRef
+        let pulledImage = clipItem(from: pulledImageRecord)
+        check("sync in: a pulled image lands metadata-first",
+              pulledImage.imageFile == nil && pulledImage.remoteImageSHA256 == "aabb"
+                  && pulledImage.remoteImageKey == "users/u/images/ab/aabb.png")
+        var pulledFileRecord = wireRecord(kind: "file", text: nil)
+        pulledFileRecord.file = SyncFileRef(name: "report.pdf", size: 10, bytesSynced: false)
+        let pulledFile = clipItem(from: pulledFileRecord)
+        check("sync in: a pulled file keeps its name, not a path",
+              pulledFile.filePath == nil && pulledFile.remoteFileName == "report.pdf"
+                  && pulledFile.preview == "report.pdf")
+        let pulledStamp = clipItem(from: wireRecord())
+        check("sync in: updatedAt + origin land from the wire",
+              pulledStamp.updatedAt == 500 && pulledStamp.originDevice == "dev-b")
+
+        // Round trip: a pinned, boarded text clip survives.
+        let roundTripped = clipItem(from: outRecord)
+        check("sync: round trip preserves the clip",
+              roundTripped.id == outClip.id && roundTripped.text == "hello"
+                  && roundTripped.pinned && roundTripped.board == "B"
+                  && roundTripped.createdAt == 400)
+        let colourBack = clipItem(from: colourRecord)
+        check("sync: colour round trip preserves kind + hex",
+              colourBack.kind == "color" && colourBack.text == "#FF8000")
+
+        // clipIsLink — the shared link test.
+        check("link: a bare URL is a link", clipIsLink(kind: "text", text: "https://example.com/x"))
+        check("link: a sentence containing a URL is not",
+              !clipIsLink(kind: "text", text: "see https://example.com/x today"))
+        check("link: plain text is not", !clipIsLink(kind: "text", text: "just words"))
+
+        // Acceptance (LWW + device-id tiebreak).
+        check("lww: a newer record is accepted",
+              syncAccepts(incomingUpdatedAt: 600, incomingDevice: "dev-a",
+                          localUpdatedAt: 500, localDevice: "dev-b"))
+        check("lww: an older record is rejected",
+              !syncAccepts(incomingUpdatedAt: 400, incomingDevice: "dev-a",
+                           localUpdatedAt: 500, localDevice: "dev-b"))
+        check("lww: on a tie the greater device id wins",
+              syncAccepts(incomingUpdatedAt: 500, incomingDevice: "dev-c",
+                          localUpdatedAt: 500, localDevice: "dev-b"))
+        check("lww: on a tie the lesser device id loses",
+              !syncAccepts(incomingUpdatedAt: 500, incomingDevice: "dev-a",
+                           localUpdatedAt: 500, localDevice: "dev-b"))
+        check("lww: the same device at the same instant is a no-op",
+              !syncAccepts(incomingUpdatedAt: 500, incomingDevice: "dev-b",
+                           localUpdatedAt: 500, localDevice: "dev-b"))
+
+        // Watermark: only a fully-applied page advances it.
+        checkEqual("watermark: a full page advances to its last rev",
+                   syncAdvancedWatermark(current: 5, pageLastRev: 9, fullyApplied: true), 9)
+        checkEqual("watermark: a partial page does not advance",
+                   syncAdvancedWatermark(current: 5, pageLastRev: 9, fullyApplied: false), 5)
+        checkEqual("watermark: never regresses",
+                   syncAdvancedWatermark(current: 9, pageLastRev: 5, fullyApplied: true), 9)
+
+        // Batching at the API's 100-clip cap.
+        let ids250 = (0..<250).map { "id-\($0)" }
+        let batches = syncBatches(ids250)
+        checkEqual("batch: 250 ids make 3 batches", batches.count, 3)
+        checkEqual("batch: sizes are 100, 100, 50", batches.map { $0.count }, [100, 100, 50])
+        check("batch: order is preserved end to end",
+              batches.first?.first == "id-0" && batches.last?.last == "id-249")
+        check("batch: empty input makes no batches", syncBatches([String]()).isEmpty)
+        checkEqual("batch: exactly 100 makes one batch", syncBatches(Array(0..<100)).count, 1)
+
+        // Per-account state: the persisted record round-trips.
+        var acct = SyncAccountState(subject: "user-1")
+        acct.watermark = 42
+        acct.outbox = ["a", "b"]
+        acct.ackedTombstones = ["gone": 123.0]
+        acct.firstSyncDone = true
+        acct.lastSyncAt = 999
+        let acctData = try! JSONEncoder().encode(acct)
+        let acctBack = try! JSONDecoder().decode(SyncAccountState.self, from: acctData)
+        check("sync state: subject, watermark + outbox survive",
+              acctBack.subject == "user-1" && acctBack.watermark == 42 && acctBack.outbox == ["a", "b"])
+        check("sync state: acked tombstones + flags survive",
+              acctBack.ackedTombstones == ["gone": 123.0] && acctBack.firstSyncDone
+                  && acctBack.lastSyncAt == 999)
+
+        // Enqueue filing decision (perf audit F6): the
+        // outbox is filed only once an account record
+        // exists on this Mac. Before that, the first
+        // sync seeds the whole history, so filing would
+        // be pure cost — and undrainable for a user who
+        // never signs in. Once a record exists, every
+        // mutation counts, including ones made while
+        // signed out after having synced.
+        check("enqueue: no account record, no filing",
+              !syncShouldEnqueue(for: SyncAccountState(subject: "")))
+        check("enqueue: a synced account's mutations are filed",
+              syncShouldEnqueue(for: acct))
+        let firstSyncAcct = SyncAccountState(subject: "user-2")
+        check("enqueue: mid-first-sync mutations are filed",
+              syncShouldEnqueue(for: firstSyncAcct))
+        var drainedAcct = SyncAccountState(subject: "user-1")
+        drainedAcct.firstSyncDone = true
+        check("enqueue: a drained outbox still files new mutations",
+              syncShouldEnqueue(for: drainedAcct))
+
+        // Account deletion failure copy: every failure
+        // path leaves the account intact, and each message
+        // says so — a failed delete never reads partial.
+        checkEqual("delete: no answer reads as not deleted, offline",
+                   deleteAccountErrorMessage(status: 0),
+                   "Couldn't reach ClipKeep Cloud, so your account has not been deleted. Check your connection and try again.")
+        checkEqual("delete: expired sign-in reads as not deleted",
+                   deleteAccountErrorMessage(status: 401),
+                   "Your sign-in expired before the deletion went through, so your account has not been deleted. Sign in again and try once more.")
+        checkEqual("delete: server error carries its status",
+                   deleteAccountErrorMessage(status: 500),
+                   "ClipKeep Cloud couldn't complete the deletion (error 500), so your account has not been deleted. Try again in a little while.")
+        check("delete: any other status takes the server-error branch",
+              deleteAccountErrorMessage(status: 404).contains("(error 404)"))
+
+        // Feed refresh gate (perf audit F1) — the decision
+        // table behind refreshList's visibility gate: a
+        // visible panel rebuilds on every call (the old
+        // behaviour); a hidden panel never rebuilds; the
+        // panel-show path rebuilds only when the feed went
+        // dirty while hidden, so a clean reopen is instant.
+        check("gate: visible panel rebuilds, clean feed",
+              feedShouldRebuild(panelVisible: true, panelShowing: false, dirty: false))
+        check("gate: visible panel rebuilds, dirty feed",
+              feedShouldRebuild(panelVisible: true, panelShowing: false, dirty: true))
+        check("gate: visible panel rebuilds on the show path too",
+              feedShouldRebuild(panelVisible: true, panelShowing: true, dirty: true))
+        check("gate: hidden panel skips, clean feed",
+              !feedShouldRebuild(panelVisible: false, panelShowing: false, dirty: false))
+        check("gate: hidden panel skips even when dirty",
+              !feedShouldRebuild(panelVisible: false, panelShowing: false, dirty: true))
+        check("gate: show path rebuilds a dirty feed",
+              feedShouldRebuild(panelVisible: false, panelShowing: true, dirty: true))
+        check("gate: show path skips a clean feed",
+              !feedShouldRebuild(panelVisible: false, panelShowing: true, dirty: false))
+
+        // Image capture format (perf audit F2) — the
+        // representation decision behind the image pipeline:
+        // already-encoded bytes are captured as offered (PNG
+        // first, then JPEG), TIFF is only the transcode
+        // fallback, and nil means the pasteboard carries no
+        // image at all.
+        checkEqual("image format: PNG beats JPEG and TIFF",
+                   imageCaptureFormat(hasPNG: true, hasJPEG: true, hasTIFF: true), "png")
+        checkEqual("image format: PNG alone",
+                   imageCaptureFormat(hasPNG: true, hasJPEG: false, hasTIFF: false), "png")
+        checkEqual("image format: JPEG beats TIFF",
+                   imageCaptureFormat(hasPNG: false, hasJPEG: true, hasTIFF: true), "jpg")
+        checkEqual("image format: JPEG alone",
+                   imageCaptureFormat(hasPNG: false, hasJPEG: true, hasTIFF: false), "jpg")
+        checkEqual("image format: TIFF alone means transcode",
+                   imageCaptureFormat(hasPNG: false, hasJPEG: false, hasTIFF: true), "tiff")
+        checkEqual("image format: no representation at all",
+                   imageCaptureFormat(hasPNG: false, hasJPEG: false, hasTIFF: false), nil)
+
+        // HTML cap (perf audit F8) — the truncation behind
+        // link meta extraction: bodies at or under the cap
+        // pass through untouched; over it, the cut lands on a
+        // UTF-8 boundary, so the page still decodes as UTF-8
+        // instead of dropping to the Latin-1 fallback (which
+        // would garble every non-ASCII title on the page).
+        let smallHTML = Data("<html><head><title>x</title>".utf8)
+        checkEqual("html cap: under the limit passes through",
+                   cappedHTMLData(smallHTML, limit: 262_144), smallHTML)
+        checkEqual("html cap: exactly at the limit passes through",
+                   cappedHTMLData(smallHTML, limit: smallHTML.count), smallHTML)
+        let asciiPage = Data(String(repeating: "a", count: 100).utf8)
+        checkEqual("html cap: ASCII truncates to the limit",
+                   cappedHTMLData(asciiPage, limit: 10).count, 10)
+        // é = 0xC3 0xA9: a cut between the two bytes must
+        // drop the partial character, and a cut after both
+        // must keep it whole.
+        var twoByteTail = Data("ab".utf8)
+        twoByteTail.append(contentsOf: [0xC3, 0xA9])
+        checkEqual("html cap: split 2-byte sequence drops the partial char",
+                   cappedHTMLData(twoByteTail, limit: 3), Data("ab".utf8))
+        var twoByteKept = twoByteTail
+        twoByteKept.append(contentsOf: [0x7A, 0x7A]) // "zz" past the cut
+        checkEqual("html cap: complete 2-byte sequence at the cut is kept",
+                   cappedHTMLData(twoByteKept, limit: 4), twoByteTail)
+        // € = 0xE2 0x82 0xAC: a cut after the second byte
+        // drops the whole partial character.
+        var threeByteTail = Data("x".utf8)
+        threeByteTail.append(contentsOf: [0xE2, 0x82, 0xAC])
+        checkEqual("html cap: split 3-byte sequence drops the partial char",
+                   cappedHTMLData(threeByteTail, limit: 3), Data("x".utf8))
+        check("html cap: truncated UTF-8 still decodes as UTF-8",
+              String(data: cappedHTMLData(threeByteTail, limit: 3), encoding: .utf8) != nil)
+        // The default limit is the audit's 256 KB.
+        let bigPage = Data(String(repeating: "a", count: 300_000).utf8)
+        checkEqual("html cap: default limit is 256 KB",
+                   cappedHTMLData(bigPage).count, 262_144)
+
+        // Search haystack (perf audit F3) — the four matched
+        // fields (text, ocrText, sourceApp, filePath), in
+        // order, each lowercased once, nil read as "". Kept
+        // per-field, never joined: the match test is per
+        // field, and a joined string could match a query
+        // across a field boundary.
+        checkEqual("haystack: fields lowercased in order",
+                   makeSearchHaystack(text: "Hello World", ocrText: "OCR Text",
+                                      sourceApp: "Safari", filePath: "/Tmp/File.PNG"),
+                   ["hello world", "ocr text", "safari", "/tmp/file.png"])
+        checkEqual("haystack: nil fields read as empty",
+                   makeSearchHaystack(text: nil, ocrText: nil, sourceApp: nil, filePath: nil),
+                   ["", "", "", ""])
+        checkEqual("haystack: a partial item keeps its slots",
+                   makeSearchHaystack(text: "Only Text", ocrText: nil, sourceApp: nil, filePath: nil),
+                   ["only text", "", "", ""])
+
+        // The match predicate over the cached form.
+        let hs = makeSearchHaystack(text: "Hello World", ocrText: "Inner Text",
+                                    sourceApp: "Safari", filePath: "/tmp/pic.png")
+        check("search: matches the text field", searchHaystackMatches(hs, query: "hello"))
+        check("search: matches the OCR field", searchHaystackMatches(hs, query: "inner"))
+        check("search: matches the source app", searchHaystackMatches(hs, query: "safa"))
+        check("search: matches the file path", searchHaystackMatches(hs, query: "pic.png"))
+        check("search: no field, no match", !searchHaystackMatches(hs, query: "finder"))
+        // "worldinner" spans the text/OCR boundary — the
+        // per-field test must NOT find it.
+        check("search: never matches across fields", !searchHaystackMatches(hs, query: "worldinner"))
+
+        // Equivalence: the cached predicate answers exactly
+        // what the original per-field expression answered,
+        // query by query, on one mixed clip.
+        var probe = ClipItem(id: "hs-probe", kind: "text", text: "Hello World", imageFile: nil,
+                             createdAt: 1, pinned: false, filePath: "/Tmp/Pic.PNG",
+                             sourceApp: "Safari", sourceBundleID: nil,
+                             ocrText: "Inner Text", board: nil, contentHash: nil)
+        probe.refreshSearchHaystack()
+        for q in ["hello", "inner", "safa", "pic.png", "worldinner", "absent"] {
+            let fields: [String?] = [probe.text, probe.ocrText, probe.sourceApp, probe.filePath]
+            let original = fields.contains { ($0 ?? "").lowercased().contains(q) }
+            check("search: cached == original for query '\(q)'",
+                  searchHaystackMatches(probe.searchHaystack ?? [], query: q) == original)
+        }
+
+        // On the clip: a fresh clip has no cache; refresh
+        // builds it; an OCR landing becomes searchable; an
+        // edit drops the old text and picks up the new.
+        var cacheItem = ClipItem(id: "hs1", kind: "text", text: "Mixed CASE", imageFile: nil,
+                                 createdAt: 1, pinned: false, filePath: nil,
+                                 sourceApp: "Notes", sourceBundleID: nil,
+                                 ocrText: nil, board: nil, contentHash: nil)
+        check("haystack: a fresh clip has none cached", cacheItem.searchHaystack == nil)
+        cacheItem.refreshSearchHaystack()
+        checkEqual("haystack: refresh builds from the item's fields",
+                   cacheItem.searchHaystack, ["mixed case", "", "notes", ""])
+        cacheItem.ocrText = "Landed OCR"
+        cacheItem.refreshSearchHaystack()
+        check("haystack: an OCR landing is searchable after refresh",
+              searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "landed"))
+        cacheItem.text = "Fresh Words"
+        cacheItem.refreshSearchHaystack()
+        check("haystack: an edit drops the old text",
+              !searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "mixed"))
+        check("haystack: an edit picks up the new text",
+              searchHaystackMatches(cacheItem.searchHaystack ?? [], query: "fresh"))
+        // The cache is derived, never persisted: it is not
+        // in the encoded form, a decoded clip starts with
+        // none (load/insert rebuild it), and every persisted
+        // field survives beside it.
+        let cacheJSON = String(data: try! JSONEncoder().encode(cacheItem), encoding: .utf8)!
+        check("haystack: not written to the history file", !cacheJSON.contains("searchHaystack"))
+        let cacheBack = try! JSONDecoder().decode(ClipItem.self, from: Data(cacheJSON.utf8))
+        check("haystack: a decoded clip has none cached", cacheBack.searchHaystack == nil)
+        check("haystack: persisted fields survive beside the cache",
+              cacheBack.text == "Fresh Words" && cacheBack.sourceApp == "Notes"
+                  && cacheBack.ocrText == "Landed OCR")
+
+        // Through the store: an inserted clip carries its
+        // haystack, so the first search never derives it.
+        store.insert(textItem("hs-store", "Unique Haystack Probe"))
+        checkEqual("haystack: insert caches it on the clip",
+                   store.items.first { $0.id == "hs-store" }?.searchHaystack,
+                   ["unique haystack probe", "", "", ""])
+
+        // Pill counts in one pass (perf audit F3) — a mixed
+        // fixture, hand-counted from countForType's branches:
+        // the link is a text clip whose whole text is one
+        // URL, so it counts as link, not text; a URL inside
+        // prose stays text.
+        func countClip(_ id: String, _ kind: String, _ text: String?) -> ClipItem {
+            ClipItem(id: id, kind: kind, text: text, imageFile: nil, createdAt: 1,
+                     pinned: false, filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        let countFixture = [
+            countClip("c1", "text", "plain words"),
+            countClip("c2", "text", "https://example.com/page"),
+            countClip("c3", "text", "see https://example.com"),
+            countClip("c4", "image", nil),
+            countClip("c5", "image", nil),
+            countClip("c6", "file", nil),
+            countClip("c7", "color", "#FF8000"),
+            countClip("c8", "color", "#00FF00"),
+        ]
+        checkEqual("counts: one pass matches the hand count",
+                   pillTypeCounts(for: countFixture),
+                   ["all": 8, "text": 2, "link": 1, "image": 2, "file": 1, "color": 2])
+        checkEqual("counts: an empty history is all zeroes",
+                   pillTypeCounts(for: []),
+                   ["all": 0, "text": 0, "link": 0, "image": 0, "file": 0, "color": 0])
+
+        // Popup contents (perf audit F3) — the names lists
+        // are the menus' variable content and therefore the
+        // rebuild signal: the board list is the saved boards
+        // in order, then boards clips are filed under that
+        // aren't saved, in first-appearance order; the app
+        // list is the distinct source apps, sorted.
+        checkEqual("boards popup: saved order, then unsaved in appearance order",
+                   boardPopupNames(boards: ["Work", "Home"],
+                                   itemBoards: ["Home", "Trips", nil, "Work", "Trips", "Later"]),
+                   ["Work", "Home", "Trips", "Later"])
+        checkEqual("boards popup: no boards anywhere is empty",
+                   boardPopupNames(boards: [], itemBoards: [nil, nil]), [])
+        checkEqual("boards popup: unsaved only, duplicates collapse",
+                   boardPopupNames(boards: [], itemBoards: ["A", "A", "B"]),
+                   ["A", "B"])
+        checkEqual("apps popup: distinct source apps, sorted",
+                   appPopupNames(sourceApps: ["Safari", nil, "Finder", "Safari", "Notes"]),
+                   ["Finder", "Notes", "Safari"])
+        checkEqual("apps popup: no sources is empty",
+                   appPopupNames(sourceApps: [nil, nil]), [])
+        check("boards popup: a renamed board changes the signature",
+              boardPopupNames(boards: ["Work"], itemBoards: [])
+                  != boardPopupNames(boards: ["Jobs"], itemBoards: []))
+        check("apps popup: a first clip from a new app changes the signature",
+              appPopupNames(sourceApps: ["Safari"])
+                  != appPopupNames(sourceApps: ["Safari", "Mail"]))
+
         // Bytes whose standard base64 spelling uses +, / and =.
         let tricky = Data([0xfb, 0xff, 0xfe, 0x00, 0x01])
         let encodedB64 = base64URLEncode(tricky)
@@ -414,6 +851,116 @@ struct ClipKeepTests {
         // the history file exists, so the footprint is > 0.
         store.saveNow()
         check("storage: disk usage counts the history store", store.diskUsageBytes > 0)
+
+        // Thumbnail cache cost + decode bookkeeping (perf
+        // audit F5): the NSCache charges each thumbnail its
+        // decoded byte size against a fixed budget, and
+        // duplicate decode requests for one file coalesce
+        // onto a single in-flight decode.
+        checkEqual("thumb cost: 552×552 square at 4 bytes/px",
+                   thumbnailByteCost(width: 552, height: 552), 1_218_816)
+        checkEqual("thumb cost: 552×311 screenshot",
+                   thumbnailByteCost(width: 552, height: 311), 686_688)
+        checkEqual("thumb cost: zero dimension costs nothing",
+                   thumbnailByteCost(width: 0, height: 552), 0)
+        checkEqual("thumb cost: negative dimensions clamp to zero",
+                   thumbnailByteCost(width: -10, height: 100), 0)
+        checkEqual("thumb budget: 48 MB",
+                   thumbnailCacheBudgetBytes, 48 * 1024 * 1024)
+        check("thumb budget: holds at least 40 worst-case thumbnails",
+              thumbnailCacheBudgetBytes / thumbnailByteCost(width: 552, height: 552) >= 40)
+        var loads = ThumbnailLoadBookkeeping()
+        check("thumb loads: first begin starts the decode", loads.begin("a.png"))
+        check("thumb loads: a duplicate begin coalesces", !loads.begin("a.png"))
+        check("thumb loads: the file reads as in flight", loads.isInFlight("a.png"))
+        check("thumb loads: another file is independent", loads.begin("b.png"))
+        loads.finish("a.png")
+        check("thumb loads: finish clears the flight", !loads.isInFlight("a.png"))
+        check("thumb loads: a finished file can decode again", loads.begin("a.png"))
+
+        // Pull-page merge index (perf audit F9): one id
+        // index per pull page replaces a linear scan per
+        // record. Positions stay exact across in-place
+        // replacements and noted appends; a removal marks
+        // the index stale and the next lookup rebuilds it
+        // from the live array — so a tombstone later in a
+        // page still finds a clip appended earlier in it.
+        var f9Index = PullPageIndex()
+        let f9Items = [localClip(id: "m-a"), localClip(id: "m-b"), localClip(id: "m-c")]
+        checkEqual("merge index: finds the first clip",
+                   f9Index.index(of: "m-a", in: f9Items), 0)
+        checkEqual("merge index: finds the middle clip",
+                   f9Index.index(of: "m-b", in: f9Items), 1)
+        check("merge index: an unknown id misses",
+              f9Index.index(of: "m-x", in: f9Items) == nil)
+        var f9Grown = f9Items
+        f9Grown.append(localClip(id: "m-d"))
+        f9Index.noteAppended(id: "m-d", at: f9Grown.count - 1)
+        checkEqual("merge index: an appended clip is findable",
+                   f9Index.index(of: "m-d", in: f9Grown), 3)
+        checkEqual("merge index: earlier positions survive an append",
+                   f9Index.index(of: "m-a", in: f9Grown), 0)
+        var f9Shrunk = f9Grown
+        f9Shrunk.remove(at: 0)
+        f9Index.noteRemoval()
+        checkEqual("merge index: positions rebuild after a removal",
+                   f9Index.index(of: "m-b", in: f9Shrunk), 0)
+        check("merge index: the removed clip misses after the rebuild",
+              f9Index.index(of: "m-a", in: f9Shrunk) == nil)
+        checkEqual("merge index: the appended clip keeps its shifted position",
+                   f9Index.index(of: "m-d", in: f9Shrunk), 2)
+        var f9SamePage = [localClip(id: "m-a")]
+        var f9SamePageIndex = PullPageIndex()
+        check("merge index: a brand-new id misses before its append",
+              f9SamePageIndex.index(of: "m-new", in: f9SamePage) == nil)
+        f9SamePage.append(localClip(id: "m-new"))
+        f9SamePageIndex.noteAppended(id: "m-new", at: f9SamePage.count - 1)
+        checkEqual("merge index: a tombstone later in the page finds the clip appended earlier in it",
+                   f9SamePageIndex.index(of: "m-new", in: f9SamePage), 1)
+        let f9Dupes = [localClip(id: "m-a"), localClip(id: "m-a"), localClip(id: "m-b")]
+        var f9DupeIndex = PullPageIndex()
+        checkEqual("merge index: duplicate ids resolve to the first, like firstIndex",
+                   f9DupeIndex.index(of: "m-a", in: f9Dupes), 0)
+        var f9StaleItems = [localClip(id: "m-a"), localClip(id: "m-b")]
+        var f9StaleIndex = PullPageIndex()
+        _ = f9StaleIndex.index(of: "m-a", in: f9StaleItems)
+        f9StaleItems.remove(at: 0)
+        f9StaleIndex.noteRemoval()
+        f9StaleItems.append(localClip(id: "m-c"))
+        f9StaleIndex.noteAppended(id: "m-c", at: f9StaleItems.count - 1)
+        checkEqual("merge index: an append made while stale is found by the rebuild",
+                   f9StaleIndex.index(of: "m-c", in: f9StaleItems), 1)
+        checkEqual("merge index: the survivor's shifted position is right after the rebuild",
+                   f9StaleIndex.index(of: "m-b", in: f9StaleItems), 0)
+
+        // Outbox drain (perf audit F9): a push batch drains
+        // every id the server answered for — applied or
+        // conflict-adopted alike — in one pass; unanswered
+        // ids stay filed for the next trigger, in order.
+        checkEqual("drain: answered ids leave, the rest keep their order",
+                   syncOutboxAfterResults(["a", "b", "c", "d"], answeredIDs: ["b", "d"]),
+                   ["a", "c"])
+        checkEqual("drain: no answers is the identity",
+                   syncOutboxAfterResults(["a", "b"], answeredIDs: []), ["a", "b"])
+        checkEqual("drain: an answered id that was never filed is a no-op",
+                   syncOutboxAfterResults(["a"], answeredIDs: ["zzz"]), ["a"])
+        checkEqual("drain: every answer drains the outbox",
+                   syncOutboxAfterResults(["a", "b"], answeredIDs: ["a", "b"]), [])
+        checkEqual("drain: a duplicated filed id drains completely, like removeAll",
+                   syncOutboxAfterResults(["a", "a", "b"], answeredIDs: ["a"]), ["b"])
+
+        // Cycle refresh coalescing (perf audit F9): a cycle
+        // rebuilds the feed at most once, at its end, and
+        // only when it actually changed something.
+        var f9Refresh = SyncCycleRefresh()
+        check("cycle refresh: nothing noted, nothing pending", !f9Refresh.takePending())
+        f9Refresh.noteChange()
+        f9Refresh.noteChange()
+        f9Refresh.noteChange()
+        check("cycle refresh: many changes in one cycle flush once", f9Refresh.takePending())
+        check("cycle refresh: the flush consumes the pending flag", !f9Refresh.takePending())
+        f9Refresh.noteChange()
+        check("cycle refresh: a later cycle can pend again", f9Refresh.takePending())
 
         // Theme legibility (Nov 18, 2026) — every theme's
         // footer icon tint, accent and on-accent must stay
