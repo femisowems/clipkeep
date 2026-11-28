@@ -1637,6 +1637,60 @@ func appPopupNames(sourceApps: [String?]) -> [String] {
     Set(sourceApps.compactMap { $0 }).sorted()
 }
 
+/// The decoded-byte cost of one cached thumbnail (perf
+/// audit F5): width × height × 4 bytes (RGBA) of the
+/// thumbnail actually cached — the number NSCache charges
+/// against its budget for the entry.
+func thumbnailByteCost(width: Int, height: Int) -> Int {
+    max(0, width) * max(0, height) * 4
+}
+
+/// The thumbnail cache's total byte budget (perf audit F5).
+/// A 552px thumbnail costs at most 552 × 552 × 4 ≈ 1.2 MB
+/// (a square image) and typically ~0.7 MB (a 16:9
+/// screenshot), so 48 MB holds roughly 40–70 thumbnails —
+/// several screenfuls of the card feed plus scroll
+/// headroom — while capping the cache's worst case far
+/// below the old dictionary's 300 entries (up to ~350 MB
+/// at the same per-image cost) before its wipe-all cliff.
+let thumbnailCacheBudgetBytes = 48 * 1024 * 1024
+
+/// In-flight bookkeeping for background thumbnail decodes
+/// (perf audit F5): the first requester for a file starts
+/// its decode; later requesters for the same file while it
+/// runs are coalesced onto that one decode instead of
+/// starting duplicates. Main thread only, like the cache
+/// and the waiter list it guards.
+struct ThumbnailLoadBookkeeping {
+    private(set) var inFlight: Set<String> = []
+
+    func isInFlight(_ name: String) -> Bool { inFlight.contains(name) }
+
+    /// True when this call starts the decode (the name was
+    /// not already in flight).
+    mutating func begin(_ name: String) -> Bool {
+        inFlight.insert(name).inserted
+    }
+
+    mutating func finish(_ name: String) {
+        inFlight.remove(name)
+    }
+}
+
+/// The "552 × 311" line under an image card's picture: the
+/// thumbnail's own pixel size, in the exact styling rowView
+/// has always built it with. Factored out (perf audit F5)
+/// because the line is now built in two places —
+/// synchronously when the thumbnail was already cached,
+/// and at decode-landing time when it was not.
+func thumbnailDimsLabel(for img: NSImage) -> NSTextField? {
+    guard let rep = img.representations.first else { return nil }
+    let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
+    dims.font = NSFont.systemFont(ofSize: 11)
+    dims.textColor = .secondaryLabelColor
+    return dims
+}
+
 // Tokens in ONE generic-password item, marked
 // ThisDeviceOnly: they must not roam via iCloud Keychain or
 // migrate to another Mac (RESEARCH-NOTES §4). Reads are
@@ -7086,31 +7140,57 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return icon
     }
 
-    // MARK: Card thumbnails (v2.12.0 lag fix)
+    // MARK: Card thumbnails (v2.12.0 lag fix; perf audit F5)
     //
     // Card surfaces used to decode the full-size image file on
     // every rebuild — NSImage(contentsOf:) in rowView, and again
     // in footerText just to read the dimensions. With an
     // image-heavy history, every panel open and every click paid
-    // several full screenshot decodes. Now each file is decoded
-    // once, downsampled to card size (552px ≈ 276pt at 2x), and
-    // cached; dimensions come from the image source's properties
-    // without decoding pixels at all. Image files are write-once
-    // with UUID names, so a name-keyed cache can't go stale.
-    // Full originals are still used where fidelity matters:
-    // pasteboard writes and the Preview window.
-    var thumbnailCache: [String: NSImage] = [:]
+    // several full screenshot decodes. Since v2.12.0 each file is
+    // decoded once, downsampled to card size (552px ≈ 276pt at
+    // 2x), and cached; dimensions come from the image source's
+    // properties without decoding pixels at all. Image files are
+    // write-once with UUID names, so a name-keyed cache can't go
+    // stale. Full originals are still used where fidelity
+    // matters: pasteboard writes and the Preview window.
+    //
+    // F5 (Nov 28, 2026): the cache is now an NSCache charged by
+    // decoded bytes (thumbnailCacheBudgetBytes) instead of a
+    // dictionary that wiped itself entirely at 300 entries —
+    // eviction is gradual and system-managed, so no rebuild
+    // re-decodes every visible image card at once. And a cache
+    // miss no longer decodes on the caller's thread: the decode
+    // runs on thumbnailQueue and the image is set into the card
+    // when it lands (bindThumbnail), so a first paint over an
+    // image-heavy history shows the empty tile for a beat
+    // instead of blocking the panel.
+    var thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = thumbnailCacheBudgetBytes
+        return cache
+    }()
     var imageDimsCache: [String: NSSize] = [:]
+    private let thumbnailQueue = DispatchQueue(label: "io.starterdev.clipkeep.thumbnails",
+                                               qos: .userInitiated, attributes: .concurrent)
+    private var thumbnailLoads = ThumbnailLoadBookkeeping()
+    // File name -> completions waiting for that file's decode
+    // to land. Main thread only, like thumbnailLoads.
+    private var thumbnailWaiters: [String: [(NSImage) -> Void]] = [:]
 
-    func cardThumbnail(forFile name: String) -> NSImage? {
-        if let cached = thumbnailCache[name] { return cached }
-        let url = store.imagesDir.appendingPathComponent(name)
+    // The decode itself, unchanged from the pre-F5
+    // cardThumbnail: source properties for the dimensions, a
+    // 552px CGImageSource thumbnail for the pixels, and a
+    // plain NSImage read as the fallback. Touches no app
+    // state, so it can run on thumbnailQueue; the caller
+    // files the results into the caches on the main thread.
+    private static func decodeThumbnailFile(at url: URL) -> (image: NSImage?, dims: NSSize?) {
+        var dims: NSSize?
         var result: NSImage?
         if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
             if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
                let w = props[kCGImagePropertyPixelWidth] as? Int,
                let h = props[kCGImagePropertyPixelHeight] as? Int {
-                imageDimsCache[name] = NSSize(width: w, height: h)
+                dims = NSSize(width: w, height: h)
             }
             if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -7121,17 +7201,82 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             }
         }
         if result == nil { result = NSImage(contentsOf: url) }
-        if let result {
-            if thumbnailCache.count > 300 { thumbnailCache.removeAll() }
-            thumbnailCache[name] = result
+        return (result, dims)
+    }
+
+    // The NSCache cost of a decoded thumbnail: its pixel
+    // size × 4 (thumbnailByteCost). The representation's
+    // pixels are the decoded size; an image with no
+    // representation falls back to its point size.
+    private func thumbnailCost(of image: NSImage) -> Int {
+        if let rep = image.representations.first {
+            return thumbnailByteCost(width: rep.pixelsWide, height: rep.pixelsHigh)
         }
-        return result
+        return thumbnailByteCost(width: Int(image.size.width), height: Int(image.size.height))
+    }
+
+    // Points iv at the thumbnail for name. On a cache hit the
+    // image is set synchronously and returned, exactly as the
+    // old cardThumbnail behaved. On a miss the view keeps the
+    // empty tile it already shows for a not-yet-available
+    // image, a background decode starts (or joins the one in
+    // flight for the same file), and when it lands the image
+    // is set — but only if iv is still tagged for this file:
+    // the view is tagged with the file name it was built for
+    // (the F4 card-identifier pattern), and cards are torn
+    // down and rebuilt constantly, so a late decode must
+    // never paint into a card that has moved on to another
+    // clip. onLoad fires (main thread) when the image is set
+    // late, so a caller can add image-dependent extras at the
+    // moment the picture appears; on a hit the caller already
+    // has the image from the return value.
+    @discardableResult
+    func bindThumbnail(forFile name: String, to iv: NSImageView,
+                       onLoad: ((NSImage) -> Void)? = nil) -> NSImage? {
+        if let cached = thumbnailCache.object(forKey: name as NSString) {
+            iv.image = cached
+            return cached
+        }
+        iv.identifier = NSUserInterfaceItemIdentifier(name)
+        thumbnailWaiters[name, default: []].append { [weak iv] img in
+            guard let iv, iv.identifier?.rawValue == name else { return }
+            iv.image = img
+            onLoad?(img)
+        }
+        guard thumbnailLoads.begin(name) else { return nil }
+        let url = store.imagesDir.appendingPathComponent(name)
+        thumbnailQueue.async { [weak self] in
+            let decoded = Self.decodeThumbnailFile(at: url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.thumbnailLoads.finish(name)
+                let waiters = self.thumbnailWaiters.removeValue(forKey: name) ?? []
+                if let dims = decoded.dims { self.imageDimsCache[name] = dims }
+                guard let image = decoded.image else { return }
+                self.thumbnailCache.setObject(image, forKey: name as NSString,
+                                              cost: self.thumbnailCost(of: image))
+                for waiter in waiters { waiter(image) }
+            }
+        }
+        return nil
     }
 
     func imageDimensions(forFile name: String) -> NSSize? {
         if let cached = imageDimsCache[name] { return cached }
-        _ = cardThumbnail(forFile: name)
-        return imageDimsCache[name]
+        // Properties only: reading the header never decodes
+        // pixels, so this stays on the caller's thread — F5
+        // moved the pixel decode off it, not this. (Pre-F5
+        // this rode in on cardThumbnail's decode; the answer
+        // is the same, since the old code also took the
+        // dimensions from these properties and nothing else.)
+        let url = store.imagesDir.appendingPathComponent(name)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let size = NSSize(width: w, height: h)
+        imageDimsCache[name] = size
+        return size
     }
 
     func footerText(for item: ClipItem) -> String {
@@ -7376,8 +7521,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         switch item.kind {
         case "image":
             let iv = NSImageView()
-            if let name = item.imageFile, let img = cardThumbnail(forFile: name) {
-                iv.image = img
+            // OCR text no longer prints on the card — the wrapping
+            // label grew to the full text and swamped it. The card
+            // shows a "Contains text" chip + one-line teaser; the
+            // full text lives in Preview. No text → dimensions.
+            // (Computed up here because the thumbnail binding
+            // below needs to know whether a dimensions line is
+            // due when its decode lands.)
+            let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var loadedThumb: NSImage?
+            if let name = item.imageFile {
+                // Perf audit F5: a cache miss no longer decodes
+                // on this thread — the tile below stays empty
+                // for a beat and bindThumbnail sets the image
+                // when the background decode lands. The
+                // dimensions line is image-dependent, so it is
+                // added whenever the picture is: now, on a
+                // cache hit (the flow below), or at landing
+                // time on a miss (this onLoad).
+                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv, weak body] img in
+                    guard ocrText.isEmpty, let iv, let body,
+                          let idx = body.arrangedSubviews.firstIndex(of: iv),
+                          let label = thumbnailDimsLabel(for: img) else { return }
+                    body.insertArrangedSubview(label, at: idx + 1)
+                }
             }
             // A pulled image clip whose bytes aren't local
             // yet renders as the empty tile above; rendering
@@ -7394,11 +7561,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             iv.heightAnchor.constraint(equalToConstant: 150).isActive = true
             body.addArrangedSubview(iv)
             fullWidth(iv)
-            // OCR text no longer prints on the card — the wrapping
-            // label grew to the full text and swamped it. The card
-            // shows a "Contains text" chip + one-line teaser; the
-            // full text lives in Preview. No text → dimensions.
-            let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !ocrText.isEmpty {
                 let metaRow = NSStackView()
                 metaRow.orientation = .horizontal
@@ -7429,11 +7591,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 metaRow.addArrangedSubview(teaser)
                 body.addArrangedSubview(metaRow)
                 fullWidth(metaRow)
-            } else if let img = iv.image, let rep = img.representations.first {
-                let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
-                dims.font = NSFont.systemFont(ofSize: 11)
-                dims.textColor = .secondaryLabelColor
-                body.addArrangedSubview(dims)
+            } else if let img = loadedThumb, let label = thumbnailDimsLabel(for: img) {
+                body.addArrangedSubview(label)
             }
         case "file":
             let row = NSStackView()
@@ -7483,7 +7642,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 enrichLinkIfNeeded(item)
                 if let name = item.linkImageFile {
                     let iv = NSImageView()
-                    iv.image = cardThumbnail(forFile: name)
+                    // Perf audit F5: sets the image now on a
+                    // cache hit, or when the background decode
+                    // lands on a miss (the tile shows its empty
+                    // state meanwhile, as it always has for an
+                    // image that isn't available yet).
+                    bindThumbnail(forFile: name, to: iv)
                     iv.imageScaling = .scaleProportionallyUpOrDown
                     iv.wantsLayer = true
                     iv.layer?.cornerRadius = 8
