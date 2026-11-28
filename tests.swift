@@ -852,6 +852,32 @@ struct ClipKeepTests {
         store.saveNow()
         check("storage: disk usage counts the history store", store.diskUsageBytes > 0)
 
+        // Thumbnail cache cost + decode bookkeeping (perf
+        // audit F5): the NSCache charges each thumbnail its
+        // decoded byte size against a fixed budget, and
+        // duplicate decode requests for one file coalesce
+        // onto a single in-flight decode.
+        checkEqual("thumb cost: 552×552 square at 4 bytes/px",
+                   thumbnailByteCost(width: 552, height: 552), 1_218_816)
+        checkEqual("thumb cost: 552×311 screenshot",
+                   thumbnailByteCost(width: 552, height: 311), 686_688)
+        checkEqual("thumb cost: zero dimension costs nothing",
+                   thumbnailByteCost(width: 0, height: 552), 0)
+        checkEqual("thumb cost: negative dimensions clamp to zero",
+                   thumbnailByteCost(width: -10, height: 100), 0)
+        checkEqual("thumb budget: 48 MB",
+                   thumbnailCacheBudgetBytes, 48 * 1024 * 1024)
+        check("thumb budget: holds at least 40 worst-case thumbnails",
+              thumbnailCacheBudgetBytes / thumbnailByteCost(width: 552, height: 552) >= 40)
+        var loads = ThumbnailLoadBookkeeping()
+        check("thumb loads: first begin starts the decode", loads.begin("a.png"))
+        check("thumb loads: a duplicate begin coalesces", !loads.begin("a.png"))
+        check("thumb loads: the file reads as in flight", loads.isInFlight("a.png"))
+        check("thumb loads: another file is independent", loads.begin("b.png"))
+        loads.finish("a.png")
+        check("thumb loads: finish clears the flight", !loads.isInFlight("a.png"))
+        check("thumb loads: a finished file can decode again", loads.begin("a.png"))
+
         // Theme legibility (Nov 18, 2026) — every theme's
         // footer icon tint, accent and on-accent must stay
         // readable against the surfaces they sit on (WCAG
