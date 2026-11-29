@@ -50,6 +50,20 @@ struct ClipItem: Codable {
     // that copied the file (v1 syncs file metadata only), so
     // there is no local path — but the card can still name it.
     var remoteFileName: String? = nil
+    // Secret detection (v2.20.0): this clip's text matched
+    // the secret detector (see detectSecret below) at
+    // capture or at its last edit. A secret clip never
+    // syncs, and — unless it is pinned or boarded — it
+    // expires after its first paste or after 24 hours
+    // (ClipStore's secret sweep). Persisted, so the flag
+    // survives relaunch. Older history files have no key
+    // for it: the custom init(from:) in the extension
+    // below decodes it with decodeIfPresent ?? false —
+    // the other late-added fields get the same tolerance
+    // from being Optional, but this one must stay a plain
+    // Bool, and a plain `= false` default does NOT make
+    // synthesized decoding tolerate a missing key.
+    var isSecret: Bool = false
     // The cached search haystack (perf audit F3): the four
     // fields a query matches against — text, ocrText,
     // sourceApp, filePath — lowercased once when the clip's
@@ -75,6 +89,7 @@ struct ClipItem: Codable {
         case linkTitle, linkImageFile, linkChecked
         case updatedAt, originDevice, originPlatform
         case remoteImageSHA256, remoteImageKey, remoteFileName
+        case isSecret
     }
 
     var effectiveUpdatedAt: Double { updatedAt ?? createdAt }
@@ -87,6 +102,31 @@ struct ClipItem: Codable {
     mutating func refreshSearchHaystack() {
         searchHaystack = makeSearchHaystack(text: text, ocrText: ocrText,
                                             sourceApp: sourceApp, filePath: filePath)
+    }
+
+    // Re-run the secret detector over the clip's current
+    // text (v2.20.0). Called at the same two points the
+    // text is born or replaced: store insert (every
+    // capture funnels through it) and edit save — so a
+    // clip edited INTO a secret gains the flag, and one
+    // edited back to ordinary text loses it.
+    mutating func refreshSecretFlag() {
+        refreshSecretFlag(detectionEnabled: true)
+    }
+
+    // The gated form (v2.20.0 round 2): the two flag
+    // points pass the user's Detect toggle
+    // (ClipKeepSecretDetection). Detection off, the flag
+    // is left exactly as it is — a new clip stays
+    // unflagged (its default), and a flag set while
+    // detection was on survives until detection is back
+    // on and the clip is re-evaluated. The detector
+    // itself stays unconditional; the gate lives here
+    // and in secretFlagAfterRefresh, never inside it.
+    mutating func refreshSecretFlag(detectionEnabled: Bool) {
+        isSecret = secretFlagAfterRefresh(kind: kind, text: text,
+                                          current: isSecret,
+                                          detectionEnabled: detectionEnabled)
     }
 
     // A tombstone copy: the same clip, stamped with its deletion
@@ -110,6 +150,78 @@ struct ClipItem: Codable {
     }
 
     var isKeeper: Bool { pinned || board != nil }
+}
+
+extension ClipItem {
+    // Hand-written Codable, field-for-field identical to
+    // what the compiler synthesized before v2.20.0, with
+    // ONE difference: isSecret. Every other late-added
+    // field is Optional, so synthesized decoding already
+    // tolerated its absence in older history files
+    // (decodeIfPresent → nil). isSecret is a non-optional
+    // Bool, and synthesized decoding calls
+    // decode(Bool.self, forKey: .isSecret) for those —
+    // which THROWS when the key is absent, failing the
+    // whole history decode (strict, bare-array and the
+    // lossy per-entry fallback in decodeHistory alike).
+    // Decoding it with decodeIfPresent ?? false restores
+    // the tolerance the other fields have, while a present
+    // key round-trips exactly. encode(to:) mirrors the
+    // synthesized version (encodeIfPresent for optionals,
+    // so nil fields stay out of the file), and living in
+    // an extension keeps the memberwise initializer.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(String.self, forKey: .kind)
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        imageFile = try container.decodeIfPresent(String.self, forKey: .imageFile)
+        createdAt = try container.decode(Double.self, forKey: .createdAt)
+        pinned = try container.decode(Bool.self, forKey: .pinned)
+        filePath = try container.decodeIfPresent(String.self, forKey: .filePath)
+        sourceApp = try container.decodeIfPresent(String.self, forKey: .sourceApp)
+        sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
+        ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText)
+        board = try container.decodeIfPresent(String.self, forKey: .board)
+        contentHash = try container.decodeIfPresent(String.self, forKey: .contentHash)
+        linkTitle = try container.decodeIfPresent(String.self, forKey: .linkTitle)
+        linkImageFile = try container.decodeIfPresent(String.self, forKey: .linkImageFile)
+        linkChecked = try container.decodeIfPresent(Bool.self, forKey: .linkChecked)
+        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
+        originDevice = try container.decodeIfPresent(String.self, forKey: .originDevice)
+        originPlatform = try container.decodeIfPresent(String.self, forKey: .originPlatform)
+        remoteImageSHA256 = try container.decodeIfPresent(String.self, forKey: .remoteImageSHA256)
+        remoteImageKey = try container.decodeIfPresent(String.self, forKey: .remoteImageKey)
+        remoteFileName = try container.decodeIfPresent(String.self, forKey: .remoteFileName)
+        isSecret = try container.decodeIfPresent(Bool.self, forKey: .isSecret) ?? false
+        searchHaystack = nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(imageFile, forKey: .imageFile)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(pinned, forKey: .pinned)
+        try container.encodeIfPresent(filePath, forKey: .filePath)
+        try container.encodeIfPresent(sourceApp, forKey: .sourceApp)
+        try container.encodeIfPresent(sourceBundleID, forKey: .sourceBundleID)
+        try container.encodeIfPresent(ocrText, forKey: .ocrText)
+        try container.encodeIfPresent(board, forKey: .board)
+        try container.encodeIfPresent(contentHash, forKey: .contentHash)
+        try container.encodeIfPresent(linkTitle, forKey: .linkTitle)
+        try container.encodeIfPresent(linkImageFile, forKey: .linkImageFile)
+        try container.encodeIfPresent(linkChecked, forKey: .linkChecked)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(originDevice, forKey: .originDevice)
+        try container.encodeIfPresent(originPlatform, forKey: .originPlatform)
+        try container.encodeIfPresent(remoteImageSHA256, forKey: .remoteImageSHA256)
+        try container.encodeIfPresent(remoteImageKey, forKey: .remoteImageKey)
+        try container.encodeIfPresent(remoteFileName, forKey: .remoteFileName)
+        try container.encode(isSecret, forKey: .isSecret)
+    }
 }
 
 // On-disk history format, v2 (v2.17.0): an envelope carrying a
@@ -149,6 +261,29 @@ final class ClipStore {
     var retentionDays: Int {
         get { defaults.object(forKey: "retentionDays") as? Int ?? 0 }
         set { defaults.set(newValue, forKey: "retentionDays"); trim(); save() }
+    }
+
+    // Secret auto-expire (v2.20.0): ON by default — a
+    // detected secret deletes itself after its first paste
+    // and never lives past 24 hours. Settings → General
+    // binds a checkbox to this key (round 2). Detection,
+    // flagging and the sync exclusion do NOT depend on
+    // this toggle — it gates only the two expiry paths.
+    var secretAutoExpireEnabled: Bool {
+        get { defaults.object(forKey: "ClipKeepSecretAutoExpire") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "ClipKeepSecretAutoExpire") }
+    }
+
+    // Secret detection (v2.20.0 round 2): ON by default.
+    // Settings → General binds a checkbox to this key.
+    // Off, the flag points (insert, edit save) stop
+    // re-evaluating clips — new captures land unflagged
+    // and existing flags are left untouched. The pure
+    // detector never reads this; the gate sits in
+    // ClipItem.refreshSecretFlag(detectionEnabled:).
+    var secretDetectionEnabled: Bool {
+        get { defaults.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "ClipKeepSecretDetection") }
     }
 
     var boards: [String] {
@@ -222,6 +357,28 @@ final class ClipStore {
     static func isPastRetention(_ item: ClipItem, retentionDays: Int, now: Double) -> Bool {
         guard retentionDays > 0, !item.isKeeper else { return false }
         return now - item.createdAt > Double(retentionDays) * 24 * 60 * 60
+    }
+
+    // The 24-hour secret expiry test (v2.20.0): a detected
+    // secret older than 24 hours (by createdAt) is purged
+    // by the sweep in trim(). Keepers are exempt — pinning
+    // or boarding a secret is an explicit "keep this"
+    // gesture, and expiring a clip the user deliberately
+    // filed would be hostile. The toggle gates the whole
+    // path: off, nothing expires however old it gets.
+    static func isExpiredSecret(_ item: ClipItem, autoExpireEnabled: Bool, now: Double) -> Bool {
+        guard autoExpireEnabled, item.isSecret, !item.isKeeper else { return false }
+        return now - item.createdAt > 24 * 60 * 60
+    }
+
+    // The after-first-paste expiry test (v2.20.0): the
+    // same population as the sweep — flagged, unpinned,
+    // unboarded — with no age condition: the paste IS the
+    // event. Copy-only actions never reach the caller of
+    // this test (the paste funnel), so they never expire
+    // a clip.
+    static func secretExpiresAfterPaste(_ item: ClipItem, autoExpireEnabled: Bool) -> Bool {
+        autoExpireEnabled && item.isSecret && !item.isKeeper
     }
 
     func load() {
@@ -303,6 +460,11 @@ final class ClipStore {
         // The search haystack is born with the clip (perf
         // audit F3), so no rebuild ever has to derive it.
         item.refreshSearchHaystack()
+        // And so is the secret flag (v2.20.0): every
+        // capture funnels through insert, so this is the
+        // one place detection runs for new clips — gated
+        // by the Detect toggle (round 2).
+        item.refreshSecretFlag(detectionEnabled: secretDetectionEnabled)
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
@@ -411,12 +573,45 @@ final class ClipStore {
         return total
     }
 
+    // The 24-hour secret sweep (v2.20.0): purge every
+    // expired secret through the same tombstone +
+    // image-delete path as the retention purge, so a local
+    // expiry looks exactly like a manual delete downstream.
+    // Runs from trim(), so it rides trim's cadence points
+    // (launch, every insert, the limit/period setters) —
+    // including when both retention knobs are at their
+    // defaults and the rest of trim() has nothing to do.
+    // Returns how many clips went.
+    @discardableResult
+    func sweepExpiredSecrets() -> Int {
+        let enabled = secretAutoExpireEnabled
+        guard enabled else { return 0 }
+        let now = Date().timeIntervalSince1970
+        var removed = 0
+        var kept: [ClipItem] = []
+        for item in items {
+            if Self.isExpiredSecret(item, autoExpireEnabled: enabled, now: now) {
+                recordTombstone(item)
+                deleteImageFile(of: item)
+                removed += 1
+            } else {
+                kept.append(item)
+            }
+        }
+        if removed > 0 { items = kept }
+        return removed
+    }
+
     // Prune the live list: keepers always stay; every other
     // clip rolls off when EITHER the count cap or the keep-for
     // period (v2.19.0) reaches it. Removals go through the
     // same tombstone + image-delete path as any other trim,
     // so sync learns of them exactly like a manual delete.
     func trim() {
+        // The secret sweep is unconditional (v2.20.0): it
+        // must run even when the count cap and the keep-for
+        // period are both off, which is the default setup.
+        sweepExpiredSecrets()
         let limit = historyLimit
         let days = retentionDays
         guard limit > 0 || days > 0 else { return }
@@ -1482,6 +1677,333 @@ func otpCodeFromClipboard(_ text: String?) -> String? {
     return stripped
 }
 
+/// Which secret-detection leg matched (v2.20.0). The
+/// family rides along with the verdict so round 2's UI
+/// (and any future tuning) can say WHY a clip was
+/// flagged, not just that it was.
+enum SecretFamily: String {
+    case knownToken   // a recognised credential shape: prefix, JWT, PEM block
+    case assignment   // keyword = value / keyword: value
+    case highEntropy  // an unlabelled token with credential-grade entropy
+}
+
+/// Secret detection (v2.20.0): does this clip's text look
+/// like a credential — an API key, a password, a token?
+///
+/// FALSE POSITIVES ARE THE WORST FAILURE this feature can
+/// have: a false negative leaves a secret in the history
+/// (the pre-feature status quo), but a false positive
+/// makes an ordinary clip vanish — it stops syncing and,
+/// with auto-expire on, deletes itself after a paste or a
+/// day. Every borderline call below is therefore biased
+/// toward NOT secret, and the legs are deliberately
+/// narrow:
+///
+/// - Only text clips are examined (kind is right there in
+///   the signature): image, file and colour clips never
+///   flag — a colour's hex and a path are not credentials.
+/// - A clip that IS a link is never a secret: a URL is
+///   material meant to be shared, query string and all.
+/// - A bare 6-digit code is never a secret: codes are
+///   transient by design, and the sign-in flow itself
+///   (v2.19.4) treats a copied code as an ordinary clip.
+/// - The assignment leg demands a keyword, a `:`/`=`
+///   separator, and a value that does not read as prose
+///   or as a placeholder — "the secret: patience" is a
+///   sentence, not a credential.
+/// - The entropy leg demands length, a digit, three
+///   character classes and real entropy, and refuses
+///   UUIDs, emails, paths, URLs and filenames outright.
+func detectSecret(kind: String, text: String?) -> SecretFamily? {
+    guard kind == "text", let text else { return nil }
+    if clipIsLink(kind: kind, text: text) { return nil }
+    if otpCodeFromClipboard(text) != nil { return nil }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    // A PEM block is unmistakable and can span lines, so
+    // it is tested against the whole text, not per token.
+    if text.contains("-----BEGIN "), text.contains("PRIVATE KEY-----") {
+        return .knownToken
+    }
+    let tokens = trimmed.split(whereSeparator: { $0.isWhitespace })
+        .map { stripTokenEdges(String($0)) }
+    for token in tokens where isKnownTokenShape(token) { return .knownToken }
+    if secretAssignmentValue(in: text) != nil { return .assignment }
+    for token in tokens where isHighEntropyToken(token) { return .highEntropy }
+    return nil
+}
+
+/// The detection gate (v2.20.0 round 2): what a clip's
+/// secret flag becomes when it is re-evaluated at a flag
+/// point (insert, edit save). Detection on, the flag is
+/// the detector's verdict, in both directions. Detection
+/// off, the flag is left exactly as it was — the gate
+/// skips the evaluation rather than clearing anything,
+/// so toggling Detect off and back on never strips
+/// protection from a clip flagged earlier. The detector
+/// itself is never gated: tests call it unconditionally.
+func secretFlagAfterRefresh(kind: String, text: String?, current: Bool, detectionEnabled: Bool) -> Bool {
+    guard detectionEnabled else { return current }
+    return detectSecret(kind: kind, text: text) != nil
+}
+
+/// The mask a secret clip's card shows instead of its
+/// text (v2.20.0 round 2). A FIXED row of bullets — the
+/// same string for every secret, whatever its length —
+/// so the mask itself leaks nothing: not the content,
+/// not even how long the secret is.
+let secretMaskString = "••••••••"
+
+/// What a card renders for a clip (v2.20.0 round 2): a
+/// secret clip renders the mask unless it has been
+/// revealed for this panel session; every other clip —
+/// and a revealed secret — renders its ordinary preview.
+/// Search still matches the real text locally (the
+/// haystack is untouched): the mask is about
+/// shoulder-surfing, not self-lockout, and a clip the
+/// user searches for still surfaces — masked.
+func secretDisplayPreview(for item: ClipItem, revealed: Bool) -> String {
+    if item.isSecret && !revealed { return secretMaskString }
+    return item.preview
+}
+
+/// The footer line a secret clip's card carries
+/// (v2.20.0 round 2): it replaces the character count,
+/// which would leak the secret's length. With
+/// auto-expire on it also states the clip's fate; off,
+/// it just names the clip as a secret. Nil for ordinary
+/// clips, whose footer is footerText's business.
+func secretFooterHint(isSecret: Bool, autoExpireEnabled: Bool) -> String? {
+    guard isSecret else { return nil }
+    return autoExpireEnabled ? "Secret · expires after paste or in 24h" : "Secret"
+}
+
+/// Strip the punctuation a token picks up from its
+/// surroundings — the quotes and brackets of the JSON or
+/// code it was copied out of, a trailing comma or full
+/// stop — so shape tests see the token itself. Only the
+/// edges are touched; the interior is the token.
+func stripTokenEdges(_ token: String) -> String {
+    token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`([{<"))
+        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`)]}>,;.:"))
+}
+
+/// Recognised credential shapes (v2.20.0): prefixes and
+/// structures so distinctive that the shape alone is the
+/// verdict. Each leg also demands a plausible length —
+/// the prefix on a stub is a fragment, not a credential.
+func isKnownTokenShape(_ token: String) -> Bool {
+    let n = token.count
+    // OpenAI-style keys, including sk-proj- project keys.
+    if token.hasPrefix("sk-"), n >= 20 { return true }
+    // Stripe secret/restricted keys, live and test.
+    if token.hasPrefix("sk_live_") || token.hasPrefix("rk_live_")
+        || token.hasPrefix("sk_test_") || token.hasPrefix("rk_test_") {
+        return n >= 24
+    }
+    // GitHub tokens: fine-grained PATs run long; the
+    // classic gh*_ family is 40 characters in total.
+    if token.hasPrefix("github_pat_") { return n >= 40 }
+    if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"].contains(where: { token.hasPrefix($0) }) {
+        return n >= 36
+    }
+    // AWS access key ids: AKIA (long-lived) or ASIA
+    // (session) plus exactly 16 upper-case/digit chars.
+    if n == 20, (token.hasPrefix("AKIA") || token.hasPrefix("ASIA")) {
+        return token.dropFirst(4).allSatisfy { $0.isUppercase || $0.isNumber }
+    }
+    // Slack tokens: xox + one of b/a/p/r/s + a hyphen.
+    if n >= 12, token.hasPrefix("xox"), token.dropFirst(4).hasPrefix("-"),
+       let kindChar = token.dropFirst(3).first, "baprs".contains(kindChar) {
+        return true
+    }
+    // Google API keys are exactly 39 chars from a
+    // URL-safe alphabet, starting AIza.
+    if token.hasPrefix("AIza"), n == 39 {
+        return token.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+    }
+    // Google OAuth access tokens start ya29.
+    if token.hasPrefix("ya29.") { return n >= 15 }
+    // JWTs: three base64url segments, the header segment
+    // starting eyJ (the base64 of {"alg"...), and a
+    // signature segment of real length.
+    let segments = token.split(separator: ".", omittingEmptySubsequences: false)
+    if segments.count == 3, segments[0].hasPrefix("eyJ"), segments[2].count >= 8,
+       segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }) {
+        return true
+    }
+    return false
+}
+
+/// The assignment leg (v2.20.0): scan the text for a
+/// credential keyword — password, api_key, client_secret
+/// and kin — followed by a `:` or `=` and a value, and
+/// return the value when the value itself is plausible
+/// (see isPlausibleSecretValue). Segments containing
+/// "://" are skipped whole: a URL's query string is not
+/// an assignment, and the detector's link rule already
+/// treats URLs as shareable material.
+func secretAssignmentValue(in text: String) -> String? {
+    let keywords = ["client_secret", "access_token", "auth_token",
+                    "api_key", "api-key", "apikey", "password", "passwd", "secret"]
+    for rawLine in text.split(whereSeparator: { $0.isNewline }) {
+        let line = String(rawLine)
+        if line.contains("://") { continue }
+        for keyword in keywords {
+            var searchFrom = line.startIndex
+            while let range = line.range(of: keyword, options: .caseInsensitive,
+                                         range: searchFrom..<line.endIndex) {
+                // The character before must not be a letter
+                // or a digit, so "xpassword" can't pose as
+                // the keyword. An underscore is allowed:
+                // my_api_key is a real variable name.
+                var beforeOK = true
+                if range.lowerBound != line.startIndex {
+                    let c = line[line.index(before: range.lowerBound)]
+                    beforeOK = !c.isLetter && !c.isNumber
+                }
+                if beforeOK, let value = assignmentValue(after: range.upperBound, in: line) {
+                    return value
+                }
+                searchFrom = range.upperBound
+            }
+        }
+    }
+    return nil
+}
+
+/// The value half of an assignment: after the keyword,
+/// optional spaces, a `:` or `=`, optional spaces, an
+/// optional opening quote, then the value as one
+/// whitespace-delimited run, minus any closing quote or
+/// list punctuation the run swallowed. Nil when the
+/// shape isn't an assignment or the value is prose, a
+/// placeholder, or too short to be a credential.
+func assignmentValue(after index: String.Index, in line: String) -> String? {
+    var i = index
+    while i < line.endIndex, line[i] == " " || line[i] == "\t" { i = line.index(after: i) }
+    guard i < line.endIndex, line[i] == ":" || line[i] == "=" else { return nil }
+    i = line.index(after: i)
+    while i < line.endIndex, line[i] == " " || line[i] == "\t" { i = line.index(after: i) }
+    guard i < line.endIndex else { return nil }
+    if line[i] == "\"" || line[i] == "'" { i = line.index(after: i) }
+    var value = ""
+    while i < line.endIndex, !line[i].isWhitespace {
+        value.append(line[i])
+        i = line.index(after: i)
+    }
+    let stripped = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"',;"))
+    guard isPlausibleSecretValue(stripped) else { return nil }
+    return stripped
+}
+
+/// Whether an assignment's value can be a credential
+/// (v2.20.0). Placeholders and documentation examples
+/// (your-key-here, <...>, abc123, ...) are not secrets —
+/// they are how READMEs teach, and flagging them would
+/// cry wolf on every copied config sample. And a lone
+/// lower-case word is prose far more often than a
+/// password ("secret: patience"), so a value must carry
+/// a digit, an upper-case letter, a symbol, or real
+/// length before it counts.
+func isPlausibleSecretValue(_ value: String) -> Bool {
+    guard value.count >= 6 else { return false }
+    let lower = value.lowercased()
+    let placeholders: Set<String> = ["xxxxxx", "......", "changeme", "change-me",
+                                     "password", "passwd", "example", "sample",
+                                     "test", "testing", "demo", "null", "none",
+                                     "redacted", "hidden", "secret", "abc123",
+                                     "your-key-here", "your_api_key", "your-api-key",
+                                     "insert-here", "placeholder"]
+    if placeholders.contains(lower) { return false }
+    if lower.hasPrefix("your-") || lower.hasPrefix("your_") { return false }
+    if value.hasPrefix("<") || value.contains("...") { return false }
+    if Set(value).count == 1 { return false }   // "aaaaaaaa" is not a credential
+    let hasDigit = value.contains { $0.isNumber }
+    let hasUpper = value.contains { $0.isUppercase }
+    let hasSymbol = value.contains { !$0.isLetter && !$0.isNumber }
+    return hasDigit || hasUpper || hasSymbol || value.count >= 12
+}
+
+/// Shannon entropy of a token, in bits per character:
+/// how unpredictable its character distribution is.
+/// Random credential material sits high (base64 tops out
+/// at 6, hex at 4); natural language and identifiers sit
+/// low, because their characters repeat unevenly.
+func shannonEntropy(of token: String) -> Double {
+    guard !token.isEmpty else { return 0 }
+    var counts: [Character: Int] = [:]
+    for ch in token { counts[ch, default: 0] += 1 }
+    let n = Double(token.count)
+    return counts.values.reduce(0.0) { acc, c in
+        let p = Double(c) / n
+        return acc - p * log2(p)
+    }
+}
+
+/// The UUID shape (v2.20.0): 8-4-4-4-12 hex groups.
+/// UUIDs are identifiers, not credentials, and the
+/// entropy leg must never fire on one — its hyphens and
+/// hex would otherwise flirt with the class test.
+func isUUIDShape(_ token: String) -> Bool {
+    let parts = token.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 5, parts.map(\.count) == [8, 4, 4, 4, 12] else { return false }
+    return token.allSatisfy { $0.isHexDigit || $0 == "-" }
+}
+
+/// The high-entropy leg (v2.20.0): an unlabelled token
+/// that still reads as generated credential material.
+/// The bar, all of it required unless noted:
+/// - length ≥ 20 (shorter strings are words and ids);
+/// - not an email, not a path, not a UUID, not a file
+///   name with a known extension;
+/// - a digit, and at least three character classes —
+///   which alone excludes long English words (one class)
+///   and hyphenated phrases (two);
+/// - entropy ≥ 4.3 bits/char. A random base64 token
+///   measures ~5+; a camelCase identifier with digits
+///   (html5lib2to3ParserFactory) measures ~4.0 because
+///   its letters repeat like language. 4.3 sits between
+///   the two populations with room on both sides.
+/// Pure hex is judged separately: hex tops out at 4.0
+/// bits/char by construction, so the class test can
+/// never pass it; instead length ≥ 48 (real hex API keys
+/// run 64) and entropy ≥ 3.5 — which deliberately leaves
+/// git SHAs (40) and MD5s (32) unflagged, because a
+/// commit hash is an identifier, not a credential.
+/// A slash-bearing token is a path or URL far more often
+/// than a key; the one exception is base64 with slashes
+/// (AWS secret keys): no leading slash, no dots, and an
+/// unambiguous entropy ≥ 4.6.
+func isHighEntropyToken(_ token: String) -> Bool {
+    guard token.count >= 20 else { return false }
+    if token.contains("@") || token.contains("\\") { return false }
+    if isUUIDShape(token) { return false }
+    if let dot = token.lastIndex(of: ".") {
+        let ext = token[token.index(after: dot)...].lowercased()
+        let fileExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "heic", "webp",
+                                           "txt", "md", "pdf", "zip", "gz", "tar",
+                                           "mov", "mp4", "mp3", "wav", "json", "xml",
+                                           "html", "htm", "csv", "log", "swift", "js", "ts"]
+        if fileExtensions.contains(ext) { return false }
+    }
+    let entropy = shannonEntropy(of: token)
+    if token.allSatisfy({ $0.isHexDigit }) {
+        return token.count >= 48 && entropy >= 3.5
+    }
+    var classes = 0
+    if token.contains(where: { $0.isLowercase }) { classes += 1 }
+    if token.contains(where: { $0.isUppercase }) { classes += 1 }
+    if token.contains(where: { $0.isNumber }) { classes += 1 }
+    if token.contains(where: { !$0.isLetter && !$0.isNumber }) { classes += 1 }
+    guard token.contains(where: { $0.isNumber }), classes >= 3 else { return false }
+    if token.contains("/") {
+        guard !token.hasPrefix("/"), !token.contains("."), entropy >= 4.6 else { return false }
+        return true
+    }
+    return entropy >= 4.3
+}
+
 /// Whether refreshList should do its rebuild (perf audit F1,
 /// Nov 27, 2026): the feed is rebuilt only when someone can
 /// see it. While the panel is visible, every call rebuilds —
@@ -2481,6 +3003,76 @@ func syncShouldEnqueue(for acct: SyncAccountState) -> Bool {
     !acct.subject.isEmpty
 }
 
+/// Whether a mutation to a clip may be filed in the
+/// outbox (v2.20.0, on top of the F6 rule above): a
+/// secret clip files NOTHING, ever — its content must
+/// never reach the wire, so its captures, edits, pins
+/// and board moves stay local by construction. A
+/// mutation whose clip is already gone (a delete) has
+/// no flag to consult and files as before: its
+/// tombstone is exactly what sync needs to hear about.
+func syncShouldFileMutation(itemIsSecret: Bool, for acct: SyncAccountState) -> Bool {
+    !itemIsSecret && syncShouldEnqueue(for: acct)
+}
+
+/// What one outbox id becomes at push time (v2.20.0).
+/// - live: the clip as it stands.
+/// - delete: an ordinary tombstone push.
+/// - deleteScrubbed: a tombstone push whose record has
+///   been scrubbed of content first (syncScrubbedForDelete)
+///   — a secret's delete must not carry the secret.
+/// - drop: the id means nothing any more (purged past
+///   retention); it simply leaves the outbox.
+/// A LIVE secret takes the scrubbed-delete path, not
+/// .live: the only way its id can be sitting in the
+/// outbox is that it was filed before it became secret
+/// (an edit) or by an explicit remote-deletion filing —
+/// either way the cloud must end up NOT holding it, and
+/// a delete is how a cloud copy goes away. The server's
+/// push is a conditional put (attribute_not_exists OR
+/// updatedAt <= incoming), so the delete applies
+/// cleanly whether or not the server ever held the
+/// clip: a never-synced secret leaves only a content-
+/// free tombstone row behind.
+enum SyncPushAction {
+    case live, delete, deleteScrubbed, drop
+}
+
+func syncPushAction(item: ClipItem?, stone: ClipItem?) -> SyncPushAction {
+    if let item {
+        return item.isSecret ? .deleteScrubbed : .live
+    }
+    if let stone {
+        return stone.isSecret ? .deleteScrubbed : .delete
+    }
+    return .drop
+}
+
+/// A copy of a clip with every content-bearing field
+/// cleared (v2.20.0): what a secret's delete record is
+/// built from, so the push that removes the cloud copy
+/// never carries the secret itself to the server.
+/// Identity, timing and origin stay — a tombstone still
+/// needs them for last-writer-wins — and the wire
+/// mapping derives kind from text, so a scrubbed record
+/// also stops reading as a link.
+func syncScrubbedForDelete(_ item: ClipItem) -> ClipItem {
+    var copy = item
+    copy.text = nil
+    copy.ocrText = nil
+    copy.linkTitle = nil
+    copy.linkImageFile = nil
+    return copy
+}
+
+/// Whether a clip joins the first-sync seeding of the
+/// outbox (v2.20.0): everything local the server has
+/// never seen — except secrets, which the server must
+/// never see at all.
+func syncSeedEligible(_ item: ClipItem) -> Bool {
+    !item.isSecret
+}
+
 /// An id → position index over the store's items, built
 /// once per pull page (perf audit F9): the merge used to
 /// run a linear firstIndex scan per incoming record —
@@ -2792,6 +3384,39 @@ final class SyncEngine {
     // account's first sync files the whole local history
     // anyway.)
     func enqueue(_ id: String) {
+        // A secret clip files nothing, ever (v2.20.0):
+        // no filing, and no cycle scheduled on its behalf
+        // — there is nothing it could legitimately send.
+        // The clip is looked up live: a mutation whose
+        // clip is already gone (a delete) finds nothing
+        // here and files as before, which is exactly
+        // right — its tombstone must still be pushed.
+        let itemIsSecret = app?.store.items.first(where: { $0.id == id })?.isSecret ?? false
+        guard syncShouldFileMutation(itemIsSecret: itemIsSecret, for: storedAccount()) else {
+            if !itemIsSecret { scheduleDebouncedSync() }
+            return
+        }
+        var acct = storedAccount()
+        if !acct.outbox.contains(id) {
+            acct.outbox.append(id)
+            saveStoredAccount(acct)
+        }
+        scheduleDebouncedSync()
+    }
+
+    // File an id for REMOTE DELETION (v2.20.0): a clip
+    // that just became secret through an edit may already
+    // exist in the cloud from its pre-secret life, and
+    // that copy has to go. This files unconditionally —
+    // the secret skip in enqueue() would otherwise strand
+    // the cloud copy forever — and at push time the id
+    // resolves through syncPushAction to a scrubbed
+    // delete record, so the removal itself carries no
+    // content. (If the clip is edited back to ordinary
+    // text before a cycle runs, the same id simply
+    // resolves to a live record again: the outbox holds
+    // ids, not intentions.)
+    func enqueueRemoteDeletion(_ id: String) {
         var acct = storedAccount()
         if syncShouldEnqueue(for: acct), !acct.outbox.contains(id) {
             acct.outbox.append(id)
@@ -2986,9 +3611,11 @@ final class SyncEngine {
         var acct = workingAccount(for: subject)
         // First sync for this account: everything local the
         // server has never seen joins the outbox (the pull
-        // above already merged what the server DID have).
+        // above already merged what the server DID have) —
+        // except secrets (v2.20.0), which the server must
+        // never see at all.
         if !acct.firstSyncDone {
-            for item in app.store.items where !acct.outbox.contains(item.id) {
+            for item in app.store.items where syncSeedEligible(item) && !acct.outbox.contains(item.id) {
                 acct.outbox.append(item.id)
             }
             acct.firstSyncDone = true
@@ -3033,7 +3660,18 @@ final class SyncEngine {
             if index >= ids.count { completion(records); return }
             let id = ids[index]
             index += 1
-            if let item = app.store.items.first(where: { $0.id == id }) {
+            // What this id currently means is one decision
+            // (v2.20.0): a live clip pushes its record, a
+            // tombstone pushes a delete, a secret — live or
+            // tombstoned — pushes a SCRUBBED delete (its
+            // content must never reach the wire, even to
+            // say "delete this"), and an id that is neither
+            // is simply dropped.
+            let item = app.store.items.first(where: { $0.id == id })
+            let stone = item == nil ? app.store.tombstones.first(where: { $0.id == id }) : nil
+            switch syncPushAction(item: item, stone: stone) {
+            case .live:
+                let item = item!
                 if item.kind == "image" {
                     prepareImageRecord(item) { ref in
                         if let ref {
@@ -3053,11 +3691,16 @@ final class SyncEngine {
                                               deviceID: app.store.deviceID, deleted: false))
                     step()
                 }
-            } else if let stone = app.store.tombstones.first(where: { $0.id == id }) {
-                records.append(syncRecord(from: stone, image: nil, fileSize: nil,
+            case .delete:
+                records.append(syncRecord(from: stone!, image: nil, fileSize: nil,
                                           deviceID: app.store.deviceID, deleted: true))
                 step()
-            } else {
+            case .deleteScrubbed:
+                records.append(syncRecord(from: syncScrubbedForDelete(item ?? stone!),
+                                          image: nil, fileSize: nil,
+                                          deviceID: app.store.deviceID, deleted: true))
+                step()
+            case .drop:
                 var acct = workingAccount(for: subject)
                 acct.outbox.removeAll { $0 == id }
                 saveStoredAccount(acct)
@@ -3399,6 +4042,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var settingsIconRadios: [NSButton] = []
     var settingsRTCheckbox: NSButton?
     var settingsClickCheckbox: NSButton?
+    var settingsSecretDetectionCheckbox: NSButton?
+    var settingsSecretAutoExpireCheckbox: NSButton?
 
     // Card click behaviour: by default a single click
     // selects and a double-click pastes — copy plus a ⌘V
@@ -3500,6 +4145,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var hotKeyRef: EventHotKeyRef?
     var stackHotKeyRef: EventHotKeyRef?
     var stackIDs: [String] = []   // Paste Stack queue, first = next out
+    // Secret reveal state (v2.20.0 round 2): the ids of
+    // secret clips the user has revealed in THIS panel
+    // session. In memory only — never persisted, never
+    // written anywhere — and cleared when the panel
+    // closes (togglePanel's close branch and the
+    // click-away resign-key path) and again, defensively,
+    // at every open before the feed rebuilds, so a
+    // revealed secret can never survive into a new panel
+    // session. Pasting or copying a secret works masked
+    // or revealed; the reveal changes only what renders.
+    var revealedSecretIDs: Set<String> = []
     // Perf audit F1: set when the feed's data changed while
     // the panel was hidden and the rebuild was deferred; the
     // next open consumes it. Starts dirty — nothing is built.
@@ -3833,10 +4489,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     // Every local mutation files its clip id with the sync
-    // engine's outbox. The filing is unconditional (the
-    // engine drains it only when signed in with sync on);
-    // deletes file the id too — at drain time the store's
-    // tombstone for it is what gets pushed.
+    // engine's outbox (the engine drains it only when
+    // signed in with sync on); deletes file the id too —
+    // at drain time the store's tombstone for it is what
+    // gets pushed. The one exception lives in the engine:
+    // a mutation to a SECRET clip files nothing (v2.20.0),
+    // because a secret must never reach the wire.
     func noteSyncMutation(_ id: String) {
         syncEngine.enqueue(id)
     }
@@ -4216,7 +4874,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 self.flashMenuBar("✓ Copied")
                 self.promptForPastePermission()
             }
+            // The paste has been issued (v2.20.0): a secret
+            // clip's one paste is also its last — see
+            // expireSecretAfterPaste.
+            self.expireSecretAfterPaste(item)
         }
+    }
+
+    // Secret auto-expire, after-paste leg (v2.20.0):
+    // every item paste path — double-click, Enter, ⌘1–9,
+    // the paste button, the context menu, the Paste Stack
+    // — funnels through pasteBack, so expiring here covers
+    // them all at the one point the paste has actually
+    // been issued (clipboard written, ⌘V sent or the
+    // honest-copy path taken; the clipboard keeps the
+    // content either way, so a manual ⌘V still lands).
+    // Copy-only actions never reach pasteBack and never
+    // expire a clip. The deletion is a manual delete in
+    // every respect — store.remove (tombstone + image
+    // file), save, sync filing — and pinned/boarded
+    // secrets are exempt: filing a secret away is an
+    // explicit keep.
+    func expireSecretAfterPaste(_ item: ClipItem) {
+        // Decide on the LIVE item, not the caller's copy:
+        // the flag and the keeper state that count are the
+        // store's, at the moment the paste lands.
+        guard let live = store.items.first(where: { $0.id == item.id }),
+              ClipStore.secretExpiresAfterPaste(live, autoExpireEnabled: store.secretAutoExpireEnabled)
+        else { return }
+        store.remove(live)
+        store.save()
+        noteSyncMutation(live.id)
     }
 
     // Shown once per launch when a paste couldn't send its
@@ -4885,11 +5573,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let newText = textView.string
         guard newText != store.items[idx].text else { previewWindow?.orderOut(nil); return }
         let wasLink = isLinkItem(store.items[idx])
+        let wasSecret = store.items[idx].isSecret
         store.items[idx].text = newText
         // The edit replaces what search matches (perf audit
         // F3): rebuild the haystack so the clip stops
         // matching its old text and starts matching the new.
         store.items[idx].refreshSearchHaystack()
+        // The edit also re-runs secret detection (v2.20.0):
+        // new text can make the clip a secret, or stop it
+        // being one — gated by the Detect toggle (round 2).
+        store.items[idx].refreshSecretFlag(detectionEnabled: store.secretDetectionEnabled)
+        let becameSecret = store.items[idx].isSecret && !wasSecret
         store.touch(id: id)
         if wasLink {
             // The URL may have changed — drop the fetched preview
@@ -4902,7 +5596,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             store.items[idx].linkChecked = nil
         }
         store.save()
-        noteSyncMutation(id)
+        if becameSecret {
+            // A clip that just became secret may already
+            // live in the cloud from its pre-secret life:
+            // file its remote deletion explicitly — the
+            // ordinary filing path now skips secrets by
+            // design (v2.20.0).
+            syncEngine.enqueueRemoteDeletion(id)
+        } else {
+            noteSyncMutation(id)
+        }
         refreshList()
         if let updated = store.items.first(where: { $0.id == id }) { enrichLinkIfNeeded(updated) }
         previewWindow?.orderOut(nil)
@@ -4949,6 +5652,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
         add("Paste", #selector(menuPaste(_:)))
         add("Copy", #selector(menuCopy(_:)))
+        if item.isSecret {
+            add(revealedSecretIDs.contains(item.id) ? "Hide secret" : "Reveal secret",
+                #selector(menuToggleSecretReveal(_:)))
+        }
         if item.kind == "image", let ocr = item.ocrText,
            !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             add("Copy Text", #selector(menuCopyText(_:)))
@@ -5009,6 +5716,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add("Delete", #selector(menuDelete(_:)))
         return menu
     }
+
+    // Secret reveal (v2.20.0 round 2): flip one clip's
+    // membership in the session reveal set and rebuild —
+    // the rebuild re-renders that card from the pure
+    // secretDisplayPreview, masked or plain.
+    func toggleSecretReveal(id: String) {
+        if revealedSecretIDs.contains(id) {
+            revealedSecretIDs.remove(id)
+        } else {
+            revealedSecretIDs.insert(id)
+        }
+        refreshList()
+    }
+
+    @objc func menuToggleSecretReveal(_ sender: NSMenuItem) { if let i = item(for: sender) { toggleSecretReveal(id: i.id) } }
+    @objc func secretRevealClicked(_ sender: NSButton) { if let f = item(for: sender) { toggleSecretReveal(id: f.id) } }
 
     @objc func menuPaste(_ sender: NSMenuItem) { if let i = item(for: sender) { pasteBack(i) } }
     @objc func menuCopy(_ sender: NSMenuItem) { if let i = item(for: sender) { copyBack(i, dismissPanel: true) } }
@@ -5764,6 +6487,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let w = notification.object as? NSWindow, w === panel, panel.isVisible else { return }
         if NSApp.modalWindow != nil { return }
         if let key = NSApp.keyWindow, (key === previewWindow || key === exclusionsWindow || key === settingsWindow) { return }
+        // The panel is stepping aside: revealed secrets
+        // re-hide with it (v2.20.0 round 2).
+        revealedSecretIDs.removeAll()
         panel.orderOut(nil)
     }
 
@@ -7533,6 +8259,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func rowView(for item: ClipItem, index: Int) -> NSView {
         let band = bandColor(for: item)
         let onBand = onBandTextColor(for: band)
+        // Secret masking (v2.20.0 round 2): everything this
+        // card renders for the clip's text goes through
+        // displayPreview — the fixed mask while the clip is
+        // masked, its ordinary preview once revealed (or
+        // for any non-secret clip). The real text is never
+        // handed to a label, a tooltip or a height
+        // measurement while masked.
+        let secretRevealed = item.isSecret && revealedSecretIDs.contains(item.id)
+        let displayPreview = secretDisplayPreview(for: item, revealed: secretRevealed)
 
         let card = NSView()
         card.identifier = NSUserInterfaceItemIdentifier(item.id)
@@ -7612,6 +8347,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 pinMark.widthAnchor.constraint(equalToConstant: 12),
                 pinMark.heightAnchor.constraint(equalToConstant: 12)
             ])
+            lastInHeader = pinMark.trailingAnchor
+        }
+        if item.isSecret {
+            // The secret marker (v2.20.0 round 2): a lock
+            // glyph + "Secret", in the header beside the
+            // type label, in the band's own colours — the
+            // card says what it is even while its text is
+            // masked. The glyph flips to an open lock while
+            // the clip is revealed for this session.
+            let lockMark = NSImageView()
+            if let img = NSImage(systemSymbolName: secretRevealed ? "lock.open.fill" : "lock.fill",
+                                 accessibilityDescription: "Secret") {
+                lockMark.image = img.withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+            }
+            lockMark.contentTintColor = onBand
+            lockMark.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(lockMark)
+            let secretText = NSTextField(labelWithString: "Secret")
+            secretText.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            secretText.textColor = onBand.withAlphaComponent(0.85)
+            secretText.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(secretText)
+            NSLayoutConstraint.activate([
+                lockMark.leadingAnchor.constraint(equalTo: lastInHeader, constant: 8),
+                lockMark.centerYAnchor.constraint(equalTo: typeText.centerYAnchor),
+                lockMark.widthAnchor.constraint(equalToConstant: 12),
+                lockMark.heightAnchor.constraint(equalToConstant: 12),
+                secretText.leadingAnchor.constraint(equalTo: lockMark.trailingAnchor, constant: 3),
+                secretText.centerYAnchor.constraint(equalTo: typeText.centerYAnchor)
+            ])
+            lastInHeader = secretText.trailingAnchor
         }
         var appBadgeLeading: NSLayoutXAxisAnchor? = nil
         if let icon = sourceAppIcon(for: item) {
@@ -7820,14 +8587,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                     body.addArrangedSubview(t)
                     fullWidth(t)
                 }
-                let u = NSTextField(labelWithString: item.preview)
+                let u = NSTextField(labelWithString: displayPreview)
                 u.font = NSFont.systemFont(ofSize: 11.5)
                 u.textColor = .secondaryLabelColor
                 u.lineBreakMode = .byTruncatingMiddle
                 body.addArrangedSubview(u)
                 fullWidth(u)
             } else {
-                let label = NSTextField(wrappingLabelWithString: item.preview)
+                let label = NSTextField(wrappingLabelWithString: displayPreview)
                 label.font = NSFont.systemFont(ofSize: 13)
                 label.textColor = .labelColor
                 label.maximumNumberOfLines = 5
@@ -7848,7 +8615,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 // 248/194/96-character clips as one truncated
                 // line each inside 5/4/2-line-tall cards.
                 label.heightAnchor.constraint(lessThanOrEqualToConstant: 88).isActive = true
-                label.heightAnchor.constraint(equalToConstant: cardLabelHeight(for: item.preview, font: NSFont.systemFont(ofSize: 13), maxLines: 5)).isActive = true
+                label.heightAnchor.constraint(equalToConstant: cardLabelHeight(for: displayPreview, font: NSFont.systemFont(ofSize: 13), maxLines: 5)).isActive = true
                 body.addArrangedSubview(label)
                 fullWidth(label)
             }
@@ -7894,7 +8661,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let del = cardIconButton(symbol: "trash", action: #selector(deleteClicked(_:)), id: item.id, tip: "Delete this clip", danger: true)
         footer.addSubview(del)
 
-        let meta = NSTextField(labelWithString: footerText(for: item))
+        // The reveal toggle (v2.20.0 round 2): secret cards
+        // only, in the footer's trailing action group. The
+        // eye flips with the state — open eye offers the
+        // reveal, slashed eye offers the re-hide.
+        var revealButton: HoverButton? = nil
+        if item.isSecret {
+            let reveal = cardIconButton(symbol: secretRevealed ? "eye.slash" : "eye",
+                                        action: #selector(secretRevealClicked(_:)), id: item.id,
+                                        tip: secretRevealed ? "Hide secret" : "Reveal secret")
+            footer.addSubview(reveal)
+            revealButton = reveal
+        }
+
+        // A secret's footer names it and its fate instead
+        // of the character count (v2.20.0 round 2) — the
+        // count would leak the masked text's length.
+        let meta = NSTextField(labelWithString: secretFooterHint(isSecret: item.isSecret,
+                                                                 autoExpireEnabled: store.secretAutoExpireEnabled)
+                                                ?? footerText(for: item))
         meta.font = NSFont.systemFont(ofSize: 11)
         meta.textColor = .secondaryLabelColor
         meta.alignment = .center
@@ -7998,8 +8783,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             meta.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             meta.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             meta.leadingAnchor.constraint(greaterThanOrEqualTo: boardButton.trailingAnchor, constant: 8),
-            meta.trailingAnchor.constraint(lessThanOrEqualTo: stack.leadingAnchor, constant: -8)
+            meta.trailingAnchor.constraint(lessThanOrEqualTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
         ])
+        if let revealButton {
+            NSLayoutConstraint.activate([
+                revealButton.trailingAnchor.constraint(equalTo: stack.leadingAnchor, constant: -4),
+                revealButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+                revealButton.widthAnchor.constraint(equalToConstant: 28),
+                revealButton.heightAnchor.constraint(equalToConstant: 28)
+            ])
+        }
 
         return card
     }
@@ -8483,6 +9276,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         purge.bezelStyle = .rounded
         settingsPurgeButton = purge
         g.addArrangedSubview(purge)
+        // Secret clips (v2.20.0 round 2): the two toggles
+        // the detector's plumbing reads — Detect gates the
+        // flag points, Auto-expire gates the two expiry
+        // paths. Neither toggle touches existing flags.
+        let secretHeadline = NSTextField(labelWithString: "Secret clips:")
+        secretHeadline.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        g.addArrangedSubview(secretHeadline)
+        let secretDetect = NSButton(checkboxWithTitle: "Detect secret clips", target: self, action: #selector(settingsSecretDetectionToggled(_:)))
+        settingsSecretDetectionCheckbox = secretDetect
+        g.addArrangedSubview(secretDetect)
+        let secretExpire = NSButton(checkboxWithTitle: "Auto-expire secret clips", target: self, action: #selector(settingsSecretAutoExpireToggled(_:)))
+        settingsSecretAutoExpireCheckbox = secretExpire
+        g.addArrangedSubview(secretExpire)
         let reset = NSButton(title: "Reset Panel Size", target: self, action: #selector(resetPanelSize))
         reset.bezelStyle = .rounded
         g.addArrangedSubview(reset)
@@ -8803,6 +9609,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func syncSettingsControls() {
         settingsPauseCheckbox?.state = capturePaused ? .on : .off
         settingsClickCheckbox?.state = pasteOnSingleClick ? .on : .off
+        settingsSecretDetectionCheckbox?.state = store.secretDetectionEnabled ? .on : .off
+        settingsSecretAutoExpireCheckbox?.state = store.secretAutoExpireEnabled ? .on : .off
         if let popup = settingsLimitPopup {
             for i in 0..<popup.numberOfItems where (popup.item(at: i)?.representedObject as? Int) == store.historyLimit {
                 popup.selectItem(at: i)
@@ -9001,6 +9809,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         UserDefaults.standard.set(sender.state == .on, forKey: "ClipKeepPasteOnSingleClick")
     }
 
+    // Secret clips toggles (v2.20.0 round 2): plain
+    // UserDefaults writes through the store's properties,
+    // exactly like the other General controls. Flipping
+    // Detect changes only future flag evaluations —
+    // existing flags are untouched either way.
+    @objc func settingsSecretDetectionToggled(_ sender: NSButton) {
+        store.secretDetectionEnabled = sender.state == .on
+    }
+
+    @objc func settingsSecretAutoExpireToggled(_ sender: NSButton) {
+        store.secretAutoExpireEnabled = sender.state == .on
+    }
+
     // Flush any debounced history save before the process goes
     // (v2.12.0) — quitting inside the 0.25s window, including
     // the updater's swap-and-relaunch, must lose nothing. The
@@ -9056,8 +9877,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     @objc func togglePanel() {
         if panel.isVisible {
+            // Reveal state dies with the panel session
+            // (v2.20.0 round 2).
+            revealedSecretIDs.removeAll()
             panel.orderOut(nil)
         } else {
+            // Defensive, same rule: a new session starts
+            // fully masked, before the feed rebuilds.
+            revealedSecretIDs.removeAll()
             // Reopening always lands on the feed (v2.18.0):
             // the Sync view is a mode, not a place the panel
             // remembers being in.

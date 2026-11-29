@@ -962,6 +962,324 @@ struct ClipKeepTests {
         f9Refresh.noteChange()
         check("cycle refresh: a later cycle can pend again", f9Refresh.takePending())
 
+        // Secret detection (v2.20.0) — the detector's three
+        // legs, biased hard toward NOT secret: a false
+        // positive makes an ordinary clip vanish, which is
+        // far worse than a missed secret. Positives pin one
+        // fixture per family; negatives pin the shapes that
+        // must never flag. Fixture values are assembled from
+        // string fragments at runtime so the source contains
+        // no credential-shaped literals (GitHub push
+        // protection); the detector receives exactly the
+        // same strings as if they were written out in full.
+        checkEqual("secret: PEM block is a known token",
+                   detectSecret(kind: "text", text: "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIE" + "owIB" + "AAKC" + "AQEA7" + "\n-----END RSA PRIVATE KEY-----"),
+                   .knownToken)
+        checkEqual("secret: OpenAI-style key is a known token",
+                   detectSecret(kind: "text", text: "sk-" + "proj-" + "abc123DEF456" + "ghi789JKL012" + "mno345PQR678" + "stu901"),
+                   .knownToken)
+        checkEqual("secret: GitHub PAT is a known token",
+                   detectSecret(kind: "text", text: "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"),
+                   .knownToken)
+        checkEqual("secret: AWS access key id is a known token",
+                   detectSecret(kind: "text", text: "AKIA" + "IOSF" + "ODNN" + "7EXA" + "MPLE"),
+                   .knownToken)
+        checkEqual("secret: Slack token is a known token",
+                   detectSecret(kind: "text", text: "xoxb-" + "123456789012-" + "1234567890123-" + "AbCdEfGhIjKlMnOp"),
+                   .knownToken)
+        checkEqual("secret: Google API key is a known token",
+                   detectSecret(kind: "text", text: "AIza" + "SyD4" + "iE2v" + "H8xK" + "9mN1" + "pQ3r" + "S5tU" + "7vW9" + "xY1z" + "A2b"),
+                   .knownToken)
+        checkEqual("secret: Google OAuth token is a known token",
+                   detectSecret(kind: "text", text: "ya29." + "AHES6ZRn" + "QjKmN1pQ" + "3rS5tU7v" + "W9xY1zA2" + "bC3"),
+                   .knownToken)
+        checkEqual("secret: JWT is a known token",
+                   detectSecret(kind: "text", text: "eyJhbGciOiJIUzI1NiIs" + "InR5cCI6IkpXVCJ9." + "eyJzdWIiOiIxMjM0" + "NTY3ODkwIiwibmFtZSI6" + "IkpvaG4gRG9lIiwiaWF0" + "IjoxNTE2MjM5MDIyfQ." + "SflKxwRJSMeKKF2QT4" + "fwpMeJf36POk6yJV" + "adQssw5c"),
+                   .knownToken)
+        checkEqual("secret: Stripe key is a known token",
+                   detectSecret(kind: "text", text: "sk_" + "live_" + "4eC3" + "9HqL" + "yjWD" + "arjt" + "T1zd" + "p7dc"),
+                   .knownToken)
+        checkEqual("secret: password assignment matches",
+                   detectSecret(kind: "text", text: "password = hunter2"),
+                   .assignment)
+        checkEqual("secret: the assignment leg extracts the value",
+                   secretAssignmentValue(in: "password = hunter2"), "hunter2")
+        checkEqual("secret: client_secret assignment matches",
+                   detectSecret(kind: "text", text: "client_secret: s3cr3tValue_9"),
+                   .assignment)
+        checkEqual("secret: an assignment inside a config block matches",
+                   detectSecret(kind: "text", text: "host = db.internal\nport = 5432\npassword = hunter2"),
+                   .assignment)
+        checkEqual("secret: an unlabelled mixed token is high entropy",
+                   detectSecret(kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0"),
+                   .highEntropy)
+        checkEqual("secret: a 64-char hex key is high entropy",
+                   detectSecret(kind: "text", text: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+                   .highEntropy)
+        checkEqual("secret: a base64 token with slashes is high entropy",
+                   detectSecret(kind: "text", text: "aB3dE5gH7jK1mN3pQ5rS7tU9vW2xY4zA6bC8d/eF0gH"),
+                   .highEntropy)
+
+        check("not secret: prose using the word secret",
+              detectSecret(kind: "text", text: "The secret to a good loaf is patience, time, and a very hot oven.") == nil)
+        check("not secret: a colon after secret does not make prose a credential",
+              detectSecret(kind: "text", text: "secret: patience is the key to good bread") == nil)
+        check("not secret: a code snippet with a tokenCount variable",
+              detectSecret(kind: "text", text: "let tokenCount = tokens.filter { $0.isActive }.count") == nil)
+        check("not secret: a UUID",
+              detectSecret(kind: "text", text: "3f8a2c1e-9b4d-4e7a-a1c5-2d6f8b0e3a47") == nil)
+        check("not secret: an email address",
+              detectSecret(kind: "text", text: "femi.sowemimo@example-domain.com") == nil)
+        check("not secret: a whole-clip URL with a long query string",
+              detectSecret(kind: "text", text: "https://example.com/verify?token=kX7vQ2mZ9pL4wR8nT3yH6sD1fG0&next=/home") == nil)
+        check("not secret: a URL mentioned in prose",
+              detectSecret(kind: "text", text: "see https://example.com/verify?token=kX7vQ2mZ9pL4wR8nT3yH6sD1fG0 for details") == nil)
+        check("not secret: a file path",
+              detectSecret(kind: "text", text: "/Users/femi/workspace/clipkeep-mac/main.swift") == nil)
+        check("not secret: a bare 6-digit code",
+              detectSecret(kind: "text", text: "482916") == nil)
+        check("not secret: a 6-digit code inside a sentence",
+              detectSecret(kind: "text", text: "your code is 482916") == nil)
+        check("not secret: a placeholder assignment",
+              detectSecret(kind: "text", text: "api_key = your-key-here") == nil)
+        check("not secret: a long English word",
+              detectSecret(kind: "text", text: "antidisestablishmentarianism") == nil)
+        check("not secret: a git SHA (40 hex) stays an identifier",
+              detectSecret(kind: "text", text: "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3") == nil)
+        check("not secret: a colour clip, whatever its text",
+              detectSecret(kind: "color", text: "#FF5733") == nil)
+        check("not secret: an image clip, whatever its text field holds",
+              detectSecret(kind: "image", text: "sk-" + "proj-" + "abc123DEF456" + "ghi789JKL012" + "mno345PQR678" + "stu901") == nil)
+        check("not secret: an sk- fragment below the length floor",
+              detectSecret(kind: "text", text: "sk-abc") == nil)
+        check("not secret: a photo filename",
+              detectSecret(kind: "text", text: "IMG_20241128_a7b9c2d4e5f6.jpg") == nil)
+        check("not secret: empty and missing text",
+              detectSecret(kind: "text", text: "   ") == nil && detectSecret(kind: "text", text: nil) == nil)
+
+        // The flag: recomputed from the clip's text, in
+        // both directions — the same call insert and edit
+        // save make.
+        var flagProbe = ClipItem(id: "sec-probe", kind: "text", text: "just some prose",
+                                 imageFile: nil, createdAt: 1, pinned: false, filePath: nil,
+                                 sourceApp: nil, sourceBundleID: nil, ocrText: nil,
+                                 board: nil, contentHash: nil)
+        flagProbe.refreshSecretFlag()
+        check("flag: prose starts unflagged", !flagProbe.isSecret)
+        flagProbe.text = "sk-" + "proj-" + "abc123DEF456" + "ghi789JKL012" + "mno345PQR678" + "stu901"
+        flagProbe.refreshSecretFlag()
+        check("flag: secret text flags the clip", flagProbe.isSecret)
+        flagProbe.text = "edited back to ordinary text"
+        flagProbe.refreshSecretFlag()
+        check("flag: editing back to prose unflags the clip", !flagProbe.isSecret)
+
+        // Codable: the flag persists, and history files
+        // written before it existed decode it as false.
+        var secretCoded = flagProbe
+        secretCoded.isSecret = true
+        let secretEncoded = try! JSONEncoder().encode(secretCoded)
+        let secretDecoded = try! JSONDecoder().decode(ClipItem.self, from: secretEncoded)
+        check("codable: isSecret survives the round trip", secretDecoded.isSecret)
+        check("codable: isSecret is in the encoded JSON",
+              String(data: secretEncoded, encoding: .utf8)?.contains("\"isSecret\":true") == true)
+        let legacySecretJSON = """
+        [{"id":"old-secret","kind":"text","text":"from v1","imageFile":null,"createdAt":42,"pinned":false}]
+        """
+        check("codable: a pre-flag history file decodes isSecret as false",
+              ClipStore.decodeHistory(from: Data(legacySecretJSON.utf8)).clips.first?.isSecret == false)
+
+        // Insert runs the detector (the capture funnel):
+        // a secret lands flagged, prose lands clean.
+        let secretStore = ClipStore()
+        secretStore.retentionDays = 0
+        let nowForSecrets = Date().timeIntervalSince1970
+        func freshClip(_ id: String, _ text: String, pinned: Bool = false) -> ClipItem {
+            ClipItem(id: id, kind: "text", text: text, imageFile: nil, createdAt: nowForSecrets,
+                     pinned: pinned, filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        secretStore.insert(freshClip("sec-cap", "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"))
+        check("flag: a captured secret is flagged at insert",
+              secretStore.items.first { $0.id == "sec-cap" }?.isSecret == true)
+        secretStore.insert(freshClip("sec-plain", "a perfectly ordinary copied sentence"))
+        check("flag: a captured sentence is not flagged",
+              secretStore.items.first { $0.id == "sec-plain" }?.isSecret == false)
+
+        // Sync exclusion: filing decision, seeding, and
+        // what an outbox id becomes at push time.
+        let secretAcct = SyncAccountState(subject: "user-1")
+        check("sync secret: a secret mutation files nothing",
+              !syncShouldFileMutation(itemIsSecret: true, for: secretAcct))
+        check("sync secret: an ordinary mutation files as before",
+              syncShouldFileMutation(itemIsSecret: false, for: secretAcct))
+        check("sync secret: no account record still files nothing",
+              !syncShouldFileMutation(itemIsSecret: false, for: SyncAccountState(subject: "")))
+        var secretItem = freshClip("sec-sync", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        secretItem.isSecret = true
+        let plainItem = freshClip("sec-plain-item", "ordinary text")
+        check("sync secret: a secret is not seeded on first sync", !syncSeedEligible(secretItem))
+        check("sync secret: an ordinary clip is seeded", syncSeedEligible(plainItem))
+        checkEqual("sync secret: a live ordinary clip pushes live",
+                   syncPushAction(item: plainItem, stone: nil), .live)
+        checkEqual("sync secret: a live secret pushes a scrubbed delete",
+                   syncPushAction(item: secretItem, stone: nil), .deleteScrubbed)
+        checkEqual("sync secret: an ordinary tombstone pushes a delete",
+                   syncPushAction(item: nil, stone: plainItem), .delete)
+        checkEqual("sync secret: a secret tombstone pushes a scrubbed delete",
+                   syncPushAction(item: nil, stone: secretItem), .deleteScrubbed)
+        checkEqual("sync secret: an id that is neither drops",
+                   syncPushAction(item: nil, stone: nil), .drop)
+        let scrubbed = syncScrubbedForDelete(secretItem)
+        check("sync secret: scrubbing clears content but keeps identity",
+              scrubbed.text == nil && scrubbed.ocrText == nil && scrubbed.linkTitle == nil
+                  && scrubbed.id == secretItem.id && scrubbed.isSecret)
+        let scrubbedRecord = syncRecord(from: scrubbed, image: nil, fileSize: nil,
+                                        deviceID: "dev-1", deleted: true)
+        check("sync secret: the scrubbed delete record carries no text",
+              scrubbedRecord.deleted && scrubbedRecord.text == nil)
+
+        // Auto-expire decisions: 24-hour sweep and
+        // after-paste, both gated by the toggle and both
+        // exempting keepers (pinning a secret is an
+        // explicit keep).
+        let expNow = Date().timeIntervalSince1970
+        func agedSecret(_ id: String, ageHours: Double, pinned: Bool = false, board: String? = nil) -> ClipItem {
+            var it = ClipItem(id: id, kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0",
+                              imageFile: nil, createdAt: expNow - ageHours * 3600, pinned: pinned,
+                              filePath: nil, sourceApp: nil, sourceBundleID: nil,
+                              ocrText: nil, board: board, contentHash: nil)
+            it.isSecret = true
+            return it
+        }
+        check("expiry: a 25-hour secret is expired",
+              ClipStore.isExpiredSecret(agedSecret("x1", ageHours: 25), autoExpireEnabled: true, now: expNow))
+        check("expiry: a 1-hour secret is not expired",
+              !ClipStore.isExpiredSecret(agedSecret("x2", ageHours: 1), autoExpireEnabled: true, now: expNow))
+        check("expiry: the toggle off stops the sweep",
+              !ClipStore.isExpiredSecret(agedSecret("x3", ageHours: 25), autoExpireEnabled: false, now: expNow))
+        check("expiry: a pinned secret never sweeps",
+              !ClipStore.isExpiredSecret(agedSecret("x4", ageHours: 25, pinned: true), autoExpireEnabled: true, now: expNow))
+        check("expiry: a boarded secret never sweeps",
+              !ClipStore.isExpiredSecret(agedSecret("x5", ageHours: 25, board: "B"), autoExpireEnabled: true, now: expNow))
+        check("expiry: an old ordinary clip is not the sweep's business",
+              !ClipStore.isExpiredSecret(plainItem, autoExpireEnabled: true, now: expNow + 48 * 3600))
+        check("expiry: a pasted secret expires",
+              ClipStore.secretExpiresAfterPaste(agedSecret("x6", ageHours: 0.01), autoExpireEnabled: true))
+        check("expiry: the toggle off stops paste expiry",
+              !ClipStore.secretExpiresAfterPaste(agedSecret("x7", ageHours: 0.01), autoExpireEnabled: false))
+        check("expiry: a pinned secret survives its paste",
+              !ClipStore.secretExpiresAfterPaste(agedSecret("x8", ageHours: 0.01, pinned: true), autoExpireEnabled: true))
+        check("expiry: a boarded secret survives its paste",
+              !ClipStore.secretExpiresAfterPaste(agedSecret("x9", ageHours: 0.01, board: "B"), autoExpireEnabled: true))
+        check("expiry: an ordinary clip never paste-expires",
+              !ClipStore.secretExpiresAfterPaste(plainItem, autoExpireEnabled: true))
+
+        // The sweep itself, through the store: an aged
+        // secret goes, a pinned one stays, and the toggle
+        // (default ON) blocks the whole path when off.
+        check("expiry: auto-expire defaults to on", secretStore.secretAutoExpireEnabled)
+        secretStore.insert(freshClip("sec-aged", "xoxb-" + "123456789012-" + "1234567890123-" + "AbCdEfGhIjKlMnOp"))
+        if let idx = secretStore.items.firstIndex(where: { $0.id == "sec-aged" }) {
+            secretStore.items[idx].createdAt = nowForSecrets - 25 * 3600
+        }
+        check("expiry: the sweep removes the aged secret",
+              secretStore.sweepExpiredSecrets() >= 1)
+        check("expiry: the aged secret is gone from the store",
+              !secretStore.items.contains { $0.id == "sec-aged" })
+        secretStore.insert(freshClip("sec-pinned", "ya29." + "AHES6ZRn" + "QjKmN1pQ" + "3rS5tU7v" + "W9xY1zA2" + "bC3", pinned: true))
+        if let idx = secretStore.items.firstIndex(where: { $0.id == "sec-pinned" }) {
+            secretStore.items[idx].createdAt = nowForSecrets - 25 * 3600
+        }
+        _ = secretStore.sweepExpiredSecrets()
+        check("expiry: the pinned aged secret survives the sweep",
+              secretStore.items.contains { $0.id == "sec-pinned" })
+        secretStore.insert(freshClip("sec-toggle", "AKIA" + "IOSF" + "ODNN" + "7EXA" + "MPLE"))
+        if let idx = secretStore.items.firstIndex(where: { $0.id == "sec-toggle" }) {
+            secretStore.items[idx].createdAt = nowForSecrets - 25 * 3600
+        }
+        UserDefaults.standard.set(false, forKey: "ClipKeepSecretAutoExpire")
+        _ = secretStore.sweepExpiredSecrets()
+        check("expiry: with the toggle off the aged secret survives",
+              secretStore.items.contains { $0.id == "sec-toggle" })
+        UserDefaults.standard.removeObject(forKey: "ClipKeepSecretAutoExpire")
+
+        // Round 2 — masking: a masked secret renders the
+        // fixed bullet string and nothing else; the mask
+        // is the same whatever the secret's length, so it
+        // leaks neither content nor length. Non-secrets,
+        // and secrets revealed for the panel session,
+        // render their ordinary preview untouched.
+        checkEqual("mask: a masked secret renders the fixed mask",
+                   secretDisplayPreview(for: secretItem, revealed: false), "••••••••")
+        var longSecretItem = freshClip("sec-long", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0" + "aB3dE5gH7jK1mN3pQ5rS7tU9")
+        longSecretItem.isSecret = true
+        check("mask: the mask does not vary with the secret's length",
+              secretDisplayPreview(for: secretItem, revealed: false)
+                  == secretDisplayPreview(for: longSecretItem, revealed: false))
+        let maskProbeSecret = secretItem.text ?? ""
+        let maskProbeChars = Array(maskProbeSecret)
+        var maskLeaks = false
+        if maskProbeChars.count >= 4 {
+            for start in 0...(maskProbeChars.count - 4) {
+                if secretMaskString.contains(String(maskProbeChars[start..<(start + 4)])) { maskLeaks = true }
+            }
+        }
+        check("mask: no 4-character run of the secret appears in the mask", !maskLeaks)
+        checkEqual("mask: a non-secret renders its preview as before",
+                   secretDisplayPreview(for: plainItem, revealed: false), plainItem.preview)
+        checkEqual("mask: a revealed secret renders its real preview",
+                   secretDisplayPreview(for: secretItem, revealed: true), secretItem.preview)
+
+        // Round 2 — the detection gate: the flag points
+        // consult it, the detector never does. On, the
+        // verdict applies in both directions; off, the
+        // evaluation is skipped and the flag is left
+        // exactly as it was, in both directions.
+        check("gate: detection on flags secret text",
+              secretFlagAfterRefresh(kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0",
+                                     current: false, detectionEnabled: true))
+        check("gate: detection on unflags prose",
+              !secretFlagAfterRefresh(kind: "text", text: "ordinary prose",
+                                      current: true, detectionEnabled: true))
+        check("gate: detection off does not flag a new secret",
+              !secretFlagAfterRefresh(kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0",
+                                      current: false, detectionEnabled: false))
+        check("gate: detection off leaves an existing flag untouched",
+              secretFlagAfterRefresh(kind: "text", text: "ordinary prose",
+                                     current: true, detectionEnabled: false))
+        var gateProbe = freshClip("sec-gate", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        gateProbe.refreshSecretFlag(detectionEnabled: false)
+        check("gate: a gated refresh leaves a new clip unflagged", !gateProbe.isSecret)
+        gateProbe.refreshSecretFlag(detectionEnabled: true)
+        check("gate: an ungated refresh flags the same clip", gateProbe.isSecret)
+
+        // Round 2 — the footer hint: a secret's footer
+        // names it (and its fate, when auto-expire is on)
+        // instead of the character count; ordinary clips
+        // get no hint and keep footerText.
+        checkEqual("footer: a secret with auto-expire on states its fate",
+                   secretFooterHint(isSecret: true, autoExpireEnabled: true),
+                   "Secret · expires after paste or in 24h")
+        checkEqual("footer: a secret with auto-expire off is just named",
+                   secretFooterHint(isSecret: true, autoExpireEnabled: false), "Secret")
+        check("footer: an ordinary clip has no secret hint",
+              secretFooterHint(isSecret: false, autoExpireEnabled: true) == nil)
+
+        // Round 2 — the Settings bindings' store side:
+        // detection defaults on, and insert honours the
+        // toggle through the same defaults key the
+        // Settings checkbox writes.
+        UserDefaults.standard.removeObject(forKey: "ClipKeepSecretDetection")
+        check("settings: secret detection defaults to on", secretStore.secretDetectionEnabled)
+        UserDefaults.standard.set(false, forKey: "ClipKeepSecretDetection")
+        secretStore.insert(freshClip("sec-nodetect", "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"))
+        check("settings: with detection off a captured secret lands unflagged",
+              secretStore.items.first { $0.id == "sec-nodetect" }?.isSecret == false)
+        UserDefaults.standard.removeObject(forKey: "ClipKeepSecretDetection")
+        secretStore.insert(freshClip("sec-detect", "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"))
+        check("settings: with detection back on the same secret flags",
+              secretStore.items.first { $0.id == "sec-detect" }?.isSecret == true)
+
         // Theme legibility (Nov 18, 2026) — every theme's
         // footer icon tint, accent and on-accent must stay
         // readable against the surfaces they sit on (WCAG
