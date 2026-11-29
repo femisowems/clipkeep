@@ -68,8 +68,10 @@ plus the ROADMAP.
    first CI run caught a legacy-decode break — non-optional Bool
    defaults are not honoured by synthesized Codable — fixed with
    a hand-written decoder). Round 2 (panel masking + reveal,
-   Settings bindings) building; the release cut stays Femi's
-   call, as always.
+   Settings bindings) MERGED Nov 28, 2026 (PR #13, merge
+   19dd319, suite 349). v2.20.0 code is COMPLETE on develop;
+   what remains is Femi's release cut + his Mac confirmation
+   (copy a fake key → flagged, masked, never synced, expires).
 10. [x] **Performance pass** — DONE Nov 28, 2026. Full audit
     (~/workspace/clipkeep-mac/PERFORMANCE-AUDIT-2026-11-27.md, 10
     findings) found the Nov 25 plan had never been implemented;
