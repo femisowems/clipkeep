@@ -1203,6 +1203,83 @@ struct ClipKeepTests {
               secretStore.items.contains { $0.id == "sec-toggle" })
         UserDefaults.standard.removeObject(forKey: "ClipKeepSecretAutoExpire")
 
+        // Round 2 — masking: a masked secret renders the
+        // fixed bullet string and nothing else; the mask
+        // is the same whatever the secret's length, so it
+        // leaks neither content nor length. Non-secrets,
+        // and secrets revealed for the panel session,
+        // render their ordinary preview untouched.
+        checkEqual("mask: a masked secret renders the fixed mask",
+                   secretDisplayPreview(for: secretItem, revealed: false), "••••••••")
+        var longSecretItem = freshClip("sec-long", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0" + "aB3dE5gH7jK1mN3pQ5rS7tU9")
+        longSecretItem.isSecret = true
+        check("mask: the mask does not vary with the secret's length",
+              secretDisplayPreview(for: secretItem, revealed: false)
+                  == secretDisplayPreview(for: longSecretItem, revealed: false))
+        let maskProbeSecret = secretItem.text ?? ""
+        let maskProbeChars = Array(maskProbeSecret)
+        var maskLeaks = false
+        if maskProbeChars.count >= 4 {
+            for start in 0...(maskProbeChars.count - 4) {
+                if secretMaskString.contains(String(maskProbeChars[start..<(start + 4)])) { maskLeaks = true }
+            }
+        }
+        check("mask: no 4-character run of the secret appears in the mask", !maskLeaks)
+        checkEqual("mask: a non-secret renders its preview as before",
+                   secretDisplayPreview(for: plainItem, revealed: false), plainItem.preview)
+        checkEqual("mask: a revealed secret renders its real preview",
+                   secretDisplayPreview(for: secretItem, revealed: true), secretItem.preview)
+
+        // Round 2 — the detection gate: the flag points
+        // consult it, the detector never does. On, the
+        // verdict applies in both directions; off, the
+        // evaluation is skipped and the flag is left
+        // exactly as it was, in both directions.
+        check("gate: detection on flags secret text",
+              secretFlagAfterRefresh(kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0",
+                                     current: false, detectionEnabled: true))
+        check("gate: detection on unflags prose",
+              !secretFlagAfterRefresh(kind: "text", text: "ordinary prose",
+                                      current: true, detectionEnabled: true))
+        check("gate: detection off does not flag a new secret",
+              !secretFlagAfterRefresh(kind: "text", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0",
+                                      current: false, detectionEnabled: false))
+        check("gate: detection off leaves an existing flag untouched",
+              secretFlagAfterRefresh(kind: "text", text: "ordinary prose",
+                                     current: true, detectionEnabled: false))
+        var gateProbe = freshClip("sec-gate", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        gateProbe.refreshSecretFlag(detectionEnabled: false)
+        check("gate: a gated refresh leaves a new clip unflagged", !gateProbe.isSecret)
+        gateProbe.refreshSecretFlag(detectionEnabled: true)
+        check("gate: an ungated refresh flags the same clip", gateProbe.isSecret)
+
+        // Round 2 — the footer hint: a secret's footer
+        // names it (and its fate, when auto-expire is on)
+        // instead of the character count; ordinary clips
+        // get no hint and keep footerText.
+        checkEqual("footer: a secret with auto-expire on states its fate",
+                   secretFooterHint(isSecret: true, autoExpireEnabled: true),
+                   "Secret · expires after paste or in 24h")
+        checkEqual("footer: a secret with auto-expire off is just named",
+                   secretFooterHint(isSecret: true, autoExpireEnabled: false), "Secret")
+        check("footer: an ordinary clip has no secret hint",
+              secretFooterHint(isSecret: false, autoExpireEnabled: true) == nil)
+
+        // Round 2 — the Settings bindings' store side:
+        // detection defaults on, and insert honours the
+        // toggle through the same defaults key the
+        // Settings checkbox writes.
+        UserDefaults.standard.removeObject(forKey: "ClipKeepSecretDetection")
+        check("settings: secret detection defaults to on", secretStore.secretDetectionEnabled)
+        UserDefaults.standard.set(false, forKey: "ClipKeepSecretDetection")
+        secretStore.insert(freshClip("sec-nodetect", "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"))
+        check("settings: with detection off a captured secret lands unflagged",
+              secretStore.items.first { $0.id == "sec-nodetect" }?.isSecret == false)
+        UserDefaults.standard.removeObject(forKey: "ClipKeepSecretDetection")
+        secretStore.insert(freshClip("sec-detect", "ghp_" + "abc123DEF456" + "ghi789JKL012" + "mno345PQ"))
+        check("settings: with detection back on the same secret flags",
+              secretStore.items.first { $0.id == "sec-detect" }?.isSecret == true)
+
         // Theme legibility (Nov 18, 2026) — every theme's
         // footer icon tint, accent and on-accent must stay
         // readable against the surfaces they sit on (WCAG

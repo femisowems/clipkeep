@@ -111,7 +111,22 @@ struct ClipItem: Codable {
     // clip edited INTO a secret gains the flag, and one
     // edited back to ordinary text loses it.
     mutating func refreshSecretFlag() {
-        isSecret = detectSecret(kind: kind, text: text) != nil
+        refreshSecretFlag(detectionEnabled: true)
+    }
+
+    // The gated form (v2.20.0 round 2): the two flag
+    // points pass the user's Detect toggle
+    // (ClipKeepSecretDetection). Detection off, the flag
+    // is left exactly as it is — a new clip stays
+    // unflagged (its default), and a flag set while
+    // detection was on survives until detection is back
+    // on and the clip is re-evaluated. The detector
+    // itself stays unconditional; the gate lives here
+    // and in secretFlagAfterRefresh, never inside it.
+    mutating func refreshSecretFlag(detectionEnabled: Bool) {
+        isSecret = secretFlagAfterRefresh(kind: kind, text: text,
+                                          current: isSecret,
+                                          detectionEnabled: detectionEnabled)
     }
 
     // A tombstone copy: the same clip, stamped with its deletion
@@ -250,14 +265,25 @@ final class ClipStore {
 
     // Secret auto-expire (v2.20.0): ON by default — a
     // detected secret deletes itself after its first paste
-    // and never lives past 24 hours. Round 1 ships the
-    // defaults key only; the Settings control that binds
-    // to it is round 2. Detection, flagging and the sync
-    // exclusion do NOT depend on this toggle — it gates
-    // only the two expiry paths.
+    // and never lives past 24 hours. Settings → General
+    // binds a checkbox to this key (round 2). Detection,
+    // flagging and the sync exclusion do NOT depend on
+    // this toggle — it gates only the two expiry paths.
     var secretAutoExpireEnabled: Bool {
         get { defaults.object(forKey: "ClipKeepSecretAutoExpire") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "ClipKeepSecretAutoExpire") }
+    }
+
+    // Secret detection (v2.20.0 round 2): ON by default.
+    // Settings → General binds a checkbox to this key.
+    // Off, the flag points (insert, edit save) stop
+    // re-evaluating clips — new captures land unflagged
+    // and existing flags are left untouched. The pure
+    // detector never reads this; the gate sits in
+    // ClipItem.refreshSecretFlag(detectionEnabled:).
+    var secretDetectionEnabled: Bool {
+        get { defaults.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "ClipKeepSecretDetection") }
     }
 
     var boards: [String] {
@@ -436,8 +462,9 @@ final class ClipStore {
         item.refreshSearchHaystack()
         // And so is the secret flag (v2.20.0): every
         // capture funnels through insert, so this is the
-        // one place detection runs for new clips.
-        item.refreshSecretFlag()
+        // one place detection runs for new clips — gated
+        // by the Detect toggle (round 2).
+        item.refreshSecretFlag(detectionEnabled: secretDetectionEnabled)
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
@@ -1704,6 +1731,51 @@ func detectSecret(kind: String, text: String?) -> SecretFamily? {
     if secretAssignmentValue(in: text) != nil { return .assignment }
     for token in tokens where isHighEntropyToken(token) { return .highEntropy }
     return nil
+}
+
+/// The detection gate (v2.20.0 round 2): what a clip's
+/// secret flag becomes when it is re-evaluated at a flag
+/// point (insert, edit save). Detection on, the flag is
+/// the detector's verdict, in both directions. Detection
+/// off, the flag is left exactly as it was — the gate
+/// skips the evaluation rather than clearing anything,
+/// so toggling Detect off and back on never strips
+/// protection from a clip flagged earlier. The detector
+/// itself is never gated: tests call it unconditionally.
+func secretFlagAfterRefresh(kind: String, text: String?, current: Bool, detectionEnabled: Bool) -> Bool {
+    guard detectionEnabled else { return current }
+    return detectSecret(kind: kind, text: text) != nil
+}
+
+/// The mask a secret clip's card shows instead of its
+/// text (v2.20.0 round 2). A FIXED row of bullets — the
+/// same string for every secret, whatever its length —
+/// so the mask itself leaks nothing: not the content,
+/// not even how long the secret is.
+let secretMaskString = "••••••••"
+
+/// What a card renders for a clip (v2.20.0 round 2): a
+/// secret clip renders the mask unless it has been
+/// revealed for this panel session; every other clip —
+/// and a revealed secret — renders its ordinary preview.
+/// Search still matches the real text locally (the
+/// haystack is untouched): the mask is about
+/// shoulder-surfing, not self-lockout, and a clip the
+/// user searches for still surfaces — masked.
+func secretDisplayPreview(for item: ClipItem, revealed: Bool) -> String {
+    if item.isSecret && !revealed { return secretMaskString }
+    return item.preview
+}
+
+/// The footer line a secret clip's card carries
+/// (v2.20.0 round 2): it replaces the character count,
+/// which would leak the secret's length. With
+/// auto-expire on it also states the clip's fate; off,
+/// it just names the clip as a secret. Nil for ordinary
+/// clips, whose footer is footerText's business.
+func secretFooterHint(isSecret: Bool, autoExpireEnabled: Bool) -> String? {
+    guard isSecret else { return nil }
+    return autoExpireEnabled ? "Secret · expires after paste or in 24h" : "Secret"
 }
 
 /// Strip the punctuation a token picks up from its
@@ -3970,6 +4042,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var settingsIconRadios: [NSButton] = []
     var settingsRTCheckbox: NSButton?
     var settingsClickCheckbox: NSButton?
+    var settingsSecretDetectionCheckbox: NSButton?
+    var settingsSecretAutoExpireCheckbox: NSButton?
 
     // Card click behaviour: by default a single click
     // selects and a double-click pastes — copy plus a ⌘V
@@ -4071,6 +4145,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var hotKeyRef: EventHotKeyRef?
     var stackHotKeyRef: EventHotKeyRef?
     var stackIDs: [String] = []   // Paste Stack queue, first = next out
+    // Secret reveal state (v2.20.0 round 2): the ids of
+    // secret clips the user has revealed in THIS panel
+    // session. In memory only — never persisted, never
+    // written anywhere — and cleared when the panel
+    // closes (togglePanel's close branch and the
+    // click-away resign-key path) and again, defensively,
+    // at every open before the feed rebuilds, so a
+    // revealed secret can never survive into a new panel
+    // session. Pasting or copying a secret works masked
+    // or revealed; the reveal changes only what renders.
+    var revealedSecretIDs: Set<String> = []
     // Perf audit F1: set when the feed's data changed while
     // the panel was hidden and the rebuild was deferred; the
     // next open consumes it. Starts dirty — nothing is built.
@@ -5496,8 +5581,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         store.items[idx].refreshSearchHaystack()
         // The edit also re-runs secret detection (v2.20.0):
         // new text can make the clip a secret, or stop it
-        // being one.
-        store.items[idx].refreshSecretFlag()
+        // being one — gated by the Detect toggle (round 2).
+        store.items[idx].refreshSecretFlag(detectionEnabled: store.secretDetectionEnabled)
         let becameSecret = store.items[idx].isSecret && !wasSecret
         store.touch(id: id)
         if wasLink {
@@ -5567,6 +5652,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
         add("Paste", #selector(menuPaste(_:)))
         add("Copy", #selector(menuCopy(_:)))
+        if item.isSecret {
+            add(revealedSecretIDs.contains(item.id) ? "Hide secret" : "Reveal secret",
+                #selector(menuToggleSecretReveal(_:)))
+        }
         if item.kind == "image", let ocr = item.ocrText,
            !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             add("Copy Text", #selector(menuCopyText(_:)))
@@ -5627,6 +5716,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add("Delete", #selector(menuDelete(_:)))
         return menu
     }
+
+    // Secret reveal (v2.20.0 round 2): flip one clip's
+    // membership in the session reveal set and rebuild —
+    // the rebuild re-renders that card from the pure
+    // secretDisplayPreview, masked or plain.
+    func toggleSecretReveal(id: String) {
+        if revealedSecretIDs.contains(id) {
+            revealedSecretIDs.remove(id)
+        } else {
+            revealedSecretIDs.insert(id)
+        }
+        refreshList()
+    }
+
+    @objc func menuToggleSecretReveal(_ sender: NSMenuItem) { if let i = item(for: sender) { toggleSecretReveal(id: i.id) } }
+    @objc func secretRevealClicked(_ sender: NSButton) { if let f = item(for: sender) { toggleSecretReveal(id: f.id) } }
 
     @objc func menuPaste(_ sender: NSMenuItem) { if let i = item(for: sender) { pasteBack(i) } }
     @objc func menuCopy(_ sender: NSMenuItem) { if let i = item(for: sender) { copyBack(i, dismissPanel: true) } }
@@ -6382,6 +6487,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let w = notification.object as? NSWindow, w === panel, panel.isVisible else { return }
         if NSApp.modalWindow != nil { return }
         if let key = NSApp.keyWindow, (key === previewWindow || key === exclusionsWindow || key === settingsWindow) { return }
+        // The panel is stepping aside: revealed secrets
+        // re-hide with it (v2.20.0 round 2).
+        revealedSecretIDs.removeAll()
         panel.orderOut(nil)
     }
 
@@ -8151,6 +8259,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func rowView(for item: ClipItem, index: Int) -> NSView {
         let band = bandColor(for: item)
         let onBand = onBandTextColor(for: band)
+        // Secret masking (v2.20.0 round 2): everything this
+        // card renders for the clip's text goes through
+        // displayPreview — the fixed mask while the clip is
+        // masked, its ordinary preview once revealed (or
+        // for any non-secret clip). The real text is never
+        // handed to a label, a tooltip or a height
+        // measurement while masked.
+        let secretRevealed = item.isSecret && revealedSecretIDs.contains(item.id)
+        let displayPreview = secretDisplayPreview(for: item, revealed: secretRevealed)
 
         let card = NSView()
         card.identifier = NSUserInterfaceItemIdentifier(item.id)
@@ -8230,6 +8347,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 pinMark.widthAnchor.constraint(equalToConstant: 12),
                 pinMark.heightAnchor.constraint(equalToConstant: 12)
             ])
+            lastInHeader = pinMark.trailingAnchor
+        }
+        if item.isSecret {
+            // The secret marker (v2.20.0 round 2): a lock
+            // glyph + "Secret", in the header beside the
+            // type label, in the band's own colours — the
+            // card says what it is even while its text is
+            // masked. The glyph flips to an open lock while
+            // the clip is revealed for this session.
+            let lockMark = NSImageView()
+            if let img = NSImage(systemSymbolName: secretRevealed ? "lock.open.fill" : "lock.fill",
+                                 accessibilityDescription: "Secret") {
+                lockMark.image = img.withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+            }
+            lockMark.contentTintColor = onBand
+            lockMark.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(lockMark)
+            let secretText = NSTextField(labelWithString: "Secret")
+            secretText.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            secretText.textColor = onBand.withAlphaComponent(0.85)
+            secretText.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(secretText)
+            NSLayoutConstraint.activate([
+                lockMark.leadingAnchor.constraint(equalTo: lastInHeader, constant: 8),
+                lockMark.centerYAnchor.constraint(equalTo: typeText.centerYAnchor),
+                lockMark.widthAnchor.constraint(equalToConstant: 12),
+                lockMark.heightAnchor.constraint(equalToConstant: 12),
+                secretText.leadingAnchor.constraint(equalTo: lockMark.trailingAnchor, constant: 3),
+                secretText.centerYAnchor.constraint(equalTo: typeText.centerYAnchor)
+            ])
+            lastInHeader = secretText.trailingAnchor
         }
         var appBadgeLeading: NSLayoutXAxisAnchor? = nil
         if let icon = sourceAppIcon(for: item) {
@@ -8438,14 +8587,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                     body.addArrangedSubview(t)
                     fullWidth(t)
                 }
-                let u = NSTextField(labelWithString: item.preview)
+                let u = NSTextField(labelWithString: displayPreview)
                 u.font = NSFont.systemFont(ofSize: 11.5)
                 u.textColor = .secondaryLabelColor
                 u.lineBreakMode = .byTruncatingMiddle
                 body.addArrangedSubview(u)
                 fullWidth(u)
             } else {
-                let label = NSTextField(wrappingLabelWithString: item.preview)
+                let label = NSTextField(wrappingLabelWithString: displayPreview)
                 label.font = NSFont.systemFont(ofSize: 13)
                 label.textColor = .labelColor
                 label.maximumNumberOfLines = 5
@@ -8466,7 +8615,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 // 248/194/96-character clips as one truncated
                 // line each inside 5/4/2-line-tall cards.
                 label.heightAnchor.constraint(lessThanOrEqualToConstant: 88).isActive = true
-                label.heightAnchor.constraint(equalToConstant: cardLabelHeight(for: item.preview, font: NSFont.systemFont(ofSize: 13), maxLines: 5)).isActive = true
+                label.heightAnchor.constraint(equalToConstant: cardLabelHeight(for: displayPreview, font: NSFont.systemFont(ofSize: 13), maxLines: 5)).isActive = true
                 body.addArrangedSubview(label)
                 fullWidth(label)
             }
@@ -8512,7 +8661,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let del = cardIconButton(symbol: "trash", action: #selector(deleteClicked(_:)), id: item.id, tip: "Delete this clip", danger: true)
         footer.addSubview(del)
 
-        let meta = NSTextField(labelWithString: footerText(for: item))
+        // The reveal toggle (v2.20.0 round 2): secret cards
+        // only, in the footer's trailing action group. The
+        // eye flips with the state — open eye offers the
+        // reveal, slashed eye offers the re-hide.
+        var revealButton: HoverButton? = nil
+        if item.isSecret {
+            let reveal = cardIconButton(symbol: secretRevealed ? "eye.slash" : "eye",
+                                        action: #selector(secretRevealClicked(_:)), id: item.id,
+                                        tip: secretRevealed ? "Hide secret" : "Reveal secret")
+            footer.addSubview(reveal)
+            revealButton = reveal
+        }
+
+        // A secret's footer names it and its fate instead
+        // of the character count (v2.20.0 round 2) — the
+        // count would leak the masked text's length.
+        let meta = NSTextField(labelWithString: secretFooterHint(isSecret: item.isSecret,
+                                                                 autoExpireEnabled: store.secretAutoExpireEnabled)
+                                                ?? footerText(for: item))
         meta.font = NSFont.systemFont(ofSize: 11)
         meta.textColor = .secondaryLabelColor
         meta.alignment = .center
@@ -8616,8 +8783,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             meta.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             meta.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             meta.leadingAnchor.constraint(greaterThanOrEqualTo: boardButton.trailingAnchor, constant: 8),
-            meta.trailingAnchor.constraint(lessThanOrEqualTo: stack.leadingAnchor, constant: -8)
+            meta.trailingAnchor.constraint(lessThanOrEqualTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
         ])
+        if let revealButton {
+            NSLayoutConstraint.activate([
+                revealButton.trailingAnchor.constraint(equalTo: stack.leadingAnchor, constant: -4),
+                revealButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+                revealButton.widthAnchor.constraint(equalToConstant: 28),
+                revealButton.heightAnchor.constraint(equalToConstant: 28)
+            ])
+        }
 
         return card
     }
@@ -9101,6 +9276,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         purge.bezelStyle = .rounded
         settingsPurgeButton = purge
         g.addArrangedSubview(purge)
+        // Secret clips (v2.20.0 round 2): the two toggles
+        // the detector's plumbing reads — Detect gates the
+        // flag points, Auto-expire gates the two expiry
+        // paths. Neither toggle touches existing flags.
+        let secretHeadline = NSTextField(labelWithString: "Secret clips:")
+        secretHeadline.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        g.addArrangedSubview(secretHeadline)
+        let secretDetect = NSButton(checkboxWithTitle: "Detect secret clips", target: self, action: #selector(settingsSecretDetectionToggled(_:)))
+        settingsSecretDetectionCheckbox = secretDetect
+        g.addArrangedSubview(secretDetect)
+        let secretExpire = NSButton(checkboxWithTitle: "Auto-expire secret clips", target: self, action: #selector(settingsSecretAutoExpireToggled(_:)))
+        settingsSecretAutoExpireCheckbox = secretExpire
+        g.addArrangedSubview(secretExpire)
         let reset = NSButton(title: "Reset Panel Size", target: self, action: #selector(resetPanelSize))
         reset.bezelStyle = .rounded
         g.addArrangedSubview(reset)
@@ -9421,6 +9609,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func syncSettingsControls() {
         settingsPauseCheckbox?.state = capturePaused ? .on : .off
         settingsClickCheckbox?.state = pasteOnSingleClick ? .on : .off
+        settingsSecretDetectionCheckbox?.state = store.secretDetectionEnabled ? .on : .off
+        settingsSecretAutoExpireCheckbox?.state = store.secretAutoExpireEnabled ? .on : .off
         if let popup = settingsLimitPopup {
             for i in 0..<popup.numberOfItems where (popup.item(at: i)?.representedObject as? Int) == store.historyLimit {
                 popup.selectItem(at: i)
@@ -9619,6 +9809,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         UserDefaults.standard.set(sender.state == .on, forKey: "ClipKeepPasteOnSingleClick")
     }
 
+    // Secret clips toggles (v2.20.0 round 2): plain
+    // UserDefaults writes through the store's properties,
+    // exactly like the other General controls. Flipping
+    // Detect changes only future flag evaluations —
+    // existing flags are untouched either way.
+    @objc func settingsSecretDetectionToggled(_ sender: NSButton) {
+        store.secretDetectionEnabled = sender.state == .on
+    }
+
+    @objc func settingsSecretAutoExpireToggled(_ sender: NSButton) {
+        store.secretAutoExpireEnabled = sender.state == .on
+    }
+
     // Flush any debounced history save before the process goes
     // (v2.12.0) — quitting inside the 0.25s window, including
     // the updater's swap-and-relaunch, must lose nothing. The
@@ -9674,8 +9877,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     @objc func togglePanel() {
         if panel.isVisible {
+            // Reveal state dies with the panel session
+            // (v2.20.0 round 2).
+            revealedSecretIDs.removeAll()
             panel.orderOut(nil)
         } else {
+            // Defensive, same rule: a new session starts
+            // fully masked, before the feed rebuilds.
+            revealedSecretIDs.removeAll()
             // Reopening always lands on the feed (v2.18.0):
             // the Sync view is a mode, not a place the panel
             // remembers being in.
