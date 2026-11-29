@@ -56,7 +56,7 @@ plus the ROADMAP.
    only (AWS console recommendation from activation day).
 
 ### App hardening for strangers
-9. [ ] **v2.20.0 — secret detection & auto-expire** (ROADMAP item 5,
+9. [x] **v2.20.0 — secret detection & auto-expire** (ROADMAP item 5,
    the reserved headline): spot likely API keys/passwords/codes,
    optionally hide from the panel, auto-delete after first paste
    or 24h. Builds on v2.19.0's retention machinery.
@@ -69,9 +69,11 @@ plus the ROADMAP.
    defaults are not honoured by synthesized Codable — fixed with
    a hand-written decoder). Round 2 (panel masking + reveal,
    Settings bindings) MERGED Nov 28, 2026 (PR #13, merge
-   19dd319, suite 349). v2.20.0 code is COMPLETE on develop;
-   what remains is Femi's release cut + his Mac confirmation
-   (copy a fake key → flagged, masked, never synced, expires).
+   19dd319, suite 349). SHIPPED Nov 28, 2026 at Femi's word —
+   release PR #14 (merge 5878b76), GitHub release marked
+   Latest, asset sha256 24f4db62…, feed revision 49. Remaining:
+   his Mac confirmation, checklist step 34 (copy a fake key →
+   flagged, masked, never synced, expires).
 10. [x] **Performance pass** — DONE Nov 28, 2026. Full audit
     (~/workspace/clipkeep-mac/PERFORMANCE-AUDIT-2026-11-27.md, 10
     findings) found the Nov 25 plan had never been implemented;
