@@ -60,6 +60,16 @@ plus the ROADMAP.
    the reserved headline): spot likely API keys/passwords/codes,
    optionally hide from the panel, auto-delete after first paste
    or 24h. Builds on v2.19.0's retention machinery.
+   IN PROGRESS Nov 28, 2026 (begun at Femi's word; auto-expire
+   default ON, per the recommendation he was given): round 1 —
+   the engine (detector, isSecret flag, sync exclusion incl.
+   scrubbed remote deletion, auto-expire plumbing) — MERGED into
+   develop Nov 28, 2026 (PR #12, merge 7bbf045, suite 332; the
+   first CI run caught a legacy-decode break — non-optional Bool
+   defaults are not honoured by synthesized Codable — fixed with
+   a hand-written decoder). Round 2 (panel masking + reveal,
+   Settings bindings) building; the release cut stays Femi's
+   call, as always.
 10. [x] **Performance pass** — DONE Nov 28, 2026. Full audit
     (~/workspace/clipkeep-mac/PERFORMANCE-AUDIT-2026-11-27.md, 10
     findings) found the Nov 25 plan had never been implemented;
