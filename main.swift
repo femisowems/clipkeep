@@ -56,9 +56,13 @@ struct ClipItem: Codable {
     // syncs, and — unless it is pinned or boarded — it
     // expires after its first paste or after 24 hours
     // (ClipStore's secret sweep). Persisted, so the flag
-    // survives relaunch; the `= false` default is what
-    // older history files decode to (the key is absent
-    // there), exactly like the other late-added fields.
+    // survives relaunch. Older history files have no key
+    // for it: the custom init(from:) in the extension
+    // below decodes it with decodeIfPresent ?? false —
+    // the other late-added fields get the same tolerance
+    // from being Optional, but this one must stay a plain
+    // Bool, and a plain `= false` default does NOT make
+    // synthesized decoding tolerate a missing key.
     var isSecret: Bool = false
     // The cached search haystack (perf audit F3): the four
     // fields a query matches against — text, ocrText,
@@ -131,6 +135,78 @@ struct ClipItem: Codable {
     }
 
     var isKeeper: Bool { pinned || board != nil }
+}
+
+extension ClipItem {
+    // Hand-written Codable, field-for-field identical to
+    // what the compiler synthesized before v2.20.0, with
+    // ONE difference: isSecret. Every other late-added
+    // field is Optional, so synthesized decoding already
+    // tolerated its absence in older history files
+    // (decodeIfPresent → nil). isSecret is a non-optional
+    // Bool, and synthesized decoding calls
+    // decode(Bool.self, forKey: .isSecret) for those —
+    // which THROWS when the key is absent, failing the
+    // whole history decode (strict, bare-array and the
+    // lossy per-entry fallback in decodeHistory alike).
+    // Decoding it with decodeIfPresent ?? false restores
+    // the tolerance the other fields have, while a present
+    // key round-trips exactly. encode(to:) mirrors the
+    // synthesized version (encodeIfPresent for optionals,
+    // so nil fields stay out of the file), and living in
+    // an extension keeps the memberwise initializer.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(String.self, forKey: .kind)
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        imageFile = try container.decodeIfPresent(String.self, forKey: .imageFile)
+        createdAt = try container.decode(Double.self, forKey: .createdAt)
+        pinned = try container.decode(Bool.self, forKey: .pinned)
+        filePath = try container.decodeIfPresent(String.self, forKey: .filePath)
+        sourceApp = try container.decodeIfPresent(String.self, forKey: .sourceApp)
+        sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
+        ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText)
+        board = try container.decodeIfPresent(String.self, forKey: .board)
+        contentHash = try container.decodeIfPresent(String.self, forKey: .contentHash)
+        linkTitle = try container.decodeIfPresent(String.self, forKey: .linkTitle)
+        linkImageFile = try container.decodeIfPresent(String.self, forKey: .linkImageFile)
+        linkChecked = try container.decodeIfPresent(Bool.self, forKey: .linkChecked)
+        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
+        originDevice = try container.decodeIfPresent(String.self, forKey: .originDevice)
+        originPlatform = try container.decodeIfPresent(String.self, forKey: .originPlatform)
+        remoteImageSHA256 = try container.decodeIfPresent(String.self, forKey: .remoteImageSHA256)
+        remoteImageKey = try container.decodeIfPresent(String.self, forKey: .remoteImageKey)
+        remoteFileName = try container.decodeIfPresent(String.self, forKey: .remoteFileName)
+        isSecret = try container.decodeIfPresent(Bool.self, forKey: .isSecret) ?? false
+        searchHaystack = nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(imageFile, forKey: .imageFile)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(pinned, forKey: .pinned)
+        try container.encodeIfPresent(filePath, forKey: .filePath)
+        try container.encodeIfPresent(sourceApp, forKey: .sourceApp)
+        try container.encodeIfPresent(sourceBundleID, forKey: .sourceBundleID)
+        try container.encodeIfPresent(ocrText, forKey: .ocrText)
+        try container.encodeIfPresent(board, forKey: .board)
+        try container.encodeIfPresent(contentHash, forKey: .contentHash)
+        try container.encodeIfPresent(linkTitle, forKey: .linkTitle)
+        try container.encodeIfPresent(linkImageFile, forKey: .linkImageFile)
+        try container.encodeIfPresent(linkChecked, forKey: .linkChecked)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(originDevice, forKey: .originDevice)
+        try container.encodeIfPresent(originPlatform, forKey: .originPlatform)
+        try container.encodeIfPresent(remoteImageSHA256, forKey: .remoteImageSHA256)
+        try container.encodeIfPresent(remoteImageKey, forKey: .remoteImageKey)
+        try container.encodeIfPresent(remoteFileName, forKey: .remoteFileName)
+        try container.encode(isSecret, forKey: .isSecret)
+    }
 }
 
 // On-disk history format, v2 (v2.17.0): an envelope carrying a
