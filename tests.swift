@@ -671,15 +671,15 @@ struct ClipKeepTests {
               renderKey(feedItem(), badge: 2) != baseKey)
         check("render key: badge loss rebuilds",
               renderKey(feedItem(), badge: 0) != baseKey)
-        var secretItem = feedItem()
-        secretItem.isSecret = true
-        let secretKey = renderKey(secretItem)
+        var rkSecretItem = feedItem()
+        rkSecretItem.isSecret = true
+        let secretKey = renderKey(rkSecretItem)
         check("render key: the secret flag rebuilds",
               secretKey != baseKey)
         check("render key: reveal rebuilds a secret card",
-              renderKey(secretItem, revealed: true) != secretKey)
+              renderKey(rkSecretItem, revealed: true) != secretKey)
         check("render key: auto-expire wording rebuilds a secret card",
-              renderKey(secretItem, autoExpire: false) != secretKey)
+              renderKey(rkSecretItem, autoExpire: false) != secretKey)
         check("render key: reveal state leaves ordinary cards alone",
               renderKey(feedItem(), revealed: true) == baseKey)
         check("render key: auto-expire leaves ordinary cards alone",
