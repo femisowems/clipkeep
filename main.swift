@@ -2074,6 +2074,134 @@ func feedShouldRebuild(panelVisible: Bool, panelShowing: Bool, dirty: Bool) -> B
     return panelShowing && dirty
 }
 
+/// One card's render key (perf audit F7 round 1,
+/// Nov 30, 2026): a canonical string over EVERY input
+/// rowView renders from, so two states with the same key
+/// produce identical cards and a reused card can never
+/// go stale. Enumerated by reading rowView, cardMenu,
+/// footerText, bandColor, typeLabel and sourceAppIcon
+/// field by field:
+///
+/// - kind — the body branch, the type label, the band.
+/// - text — the text/link body preview, the colour
+///   swatch and footer hex, the footer character count,
+///   the colour band; link-ness (clipIsLink) derives
+///   from kind + text, so the link branch, its band and
+///   its label are covered too, as is the right-click
+///   menu's Transform/JSON/URL presence, which reads
+///   only text.
+/// - pinned — the header pin mark, the footer pin
+///   button, the menu's Pin/Unpin.
+/// - board + the boards list — the footer popup's
+///   header title and menu, the card menu's board
+///   submenu. A boards-list change changes every key,
+///   so every card rebuilds — the old behaviour for
+///   that rare event.
+/// - isSecret — the header lock + "Secret", the reveal
+///   button, the menu item, the footer hint; and, for
+///   secret clips only, the revealed flag (mask vs real
+///   preview, lock glyph, eye glyph, menu wording) and
+///   the auto-expire flag (the hint's wording). Both
+///   are excluded for ordinary clips, so flipping them
+///   never rebuilds a card they don't affect.
+/// - sourceApp + sourceBundleID — the band palette key
+///   (bundle ID, falling back to app name) and the
+///   source-app badge icon (bundle ID).
+/// - imageFile — the image card's thumbnail binding and
+///   footer format/dimensions; image bytes are
+///   write-once under UUID names, so the name IS the
+///   content's identity (the F5 cache keys on it too).
+/// - ocrText — the image card's "Contains text" chip +
+///   teaser, and the menu's Copy/Paste-as-Text items.
+/// - filePath + remoteFileName — the file card's icon,
+///   name (preview derives from these) and path line.
+/// - linkTitle + linkImageFile — the link card's title
+///   label and preview image binding.
+/// - badge — the ⌘n header badge, the one rendered
+///   value that comes from the card's POSITION, not the
+///   clip: a capture that shifts a card's badge number
+///   rebuilds that card (at most nine), and a reorder
+///   that leaves every badge untouched rebuilds none.
+///
+/// Deliberately NOT in the key: createdAt — the header
+/// time label is F4's refreshTimeLabels' job, updated
+/// in place (and immutable per clip anyway);
+/// linkChecked — never rendered, it only gates the
+/// enrichment fetch, whose results land as linkTitle /
+/// linkImageFile changes; contentHash and the origin /
+/// updatedAt stamps — never rendered. One rendered
+/// value lives outside the key by necessity: a file
+/// card's footer byte count, which footerText reads
+/// from the filesystem, not the clip — it catches up
+/// on that card's next rebuild for any other reason.
+///
+/// Segments are length-prefixed: clip text is
+/// arbitrary, so a bare separator join could collide
+/// across a field boundary; a length prefix cannot.
+func cardRenderKey(for item: ClipItem, badge: Int, revealed: Bool,
+                   autoExpireEnabled: Bool, boards: [String]) -> String {
+    var parts: [String] = []
+    func add(_ s: String?) { parts.append(s.map { "\($0.count):\($0)" } ?? "-") }
+    add(item.kind)
+    add(item.text)
+    parts.append(item.pinned ? "P" : "-")
+    add(item.board)
+    parts.append(item.isSecret ? "S" : "-")
+    if item.isSecret {
+        parts.append(revealed ? "R" : "M")
+        parts.append(autoExpireEnabled ? "E" : "-")
+    }
+    add(item.sourceApp)
+    add(item.sourceBundleID)
+    add(item.imageFile)
+    add(item.ocrText)
+    add(item.filePath)
+    add(item.remoteFileName)
+    add(item.linkTitle)
+    add(item.linkImageFile)
+    parts.append("B\(badge)")
+    parts.append("N\(boards.count)")
+    for name in boards { add(name) }
+    return parts.joined(separator: "|")
+}
+
+/// The state of one rendered card: which clip it shows,
+/// and the render key its view was built from.
+struct FeedCardState: Equatable {
+    let id: String
+    let key: String
+}
+
+/// The diff between the cards on screen and the cards
+/// a new visible list wants (perf audit F7 round 1):
+/// keep reuses the existing view untouched, build makes
+/// a card (or remakes one whose key changed), remove
+/// tears one down. Sets, unordered — placement order is
+/// the new list's own business.
+struct FeedCardDiff: Equatable {
+    var keep: Set<String>
+    var build: Set<String>
+    var remove: Set<String>
+}
+
+func feedCardDiff(old: [FeedCardState], new: [FeedCardState]) -> FeedCardDiff {
+    let oldKeys = Dictionary(old.map { ($0.id, $0.key) },
+                             uniquingKeysWith: { first, _ in first })
+    let newIDs = Set(new.map { $0.id })
+    var diff = FeedCardDiff(keep: [], build: [], remove: [])
+    for state in new {
+        if oldKeys[state.id] == state.key {
+            diff.keep.insert(state.id)
+        } else {
+            diff.build.insert(state.id)
+        }
+    }
+    for state in old where !newIDs.contains(state.id) {
+        diff.remove.insert(state.id)
+    }
+    return diff
+}
+
 /// Which pasteboard representation an image copy is captured
 /// from (perf audit F2, Nov 27, 2026): the already-encoded
 /// bytes, exactly as offered — PNG first (lossless, and what
@@ -4216,6 +4344,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // the panel was hidden and the rebuild was deferred; the
     // next open consumes it. Starts dirty — nothing is built.
     var feedDirty = true
+    // Perf audit F7 round 1: the render state of the cards
+    // currently in the feed — id + cardRenderKey per card,
+    // in display order — so refreshList can diff against
+    // it and reuse the views whose key is unchanged
+    // instead of rebuilding every card every time.
+    var renderedCardStates: [FeedCardState] = []
+    // Set by applyTheme before its refreshList: a theme
+    // change repaints every card, so the next placement
+    // ignores the diff and builds the whole feed fresh.
+    // Consumed by placeCards, after the F1 gate — a theme
+    // change made while the panel is hidden still forces
+    // the full rebuild when the feed next renders.
+    var feedForceFullRebuild = false
     // Perf audit F2: image copies are hashed (and TIFF-only
     // copies transcoded) here instead of on the poll's run
     // loop. Serial, so image captures complete in the order
@@ -6639,6 +6780,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshAvatarButton()
         refreshSyncView()
         refreshUpdateStrip()
+        // Every card repaints in a theme (F7 round 1):
+        // card reuse must not keep a card painted in the
+        // old theme's colours.
+        feedForceFullRebuild = true
         refreshList()
     }
 
@@ -7817,8 +7962,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             pillTabs.setCounts(pillTypeCounts(for: store.items))
         }
 
-        for view in listStack.arrangedSubviews { listStack.removeArrangedSubview(view); view.removeFromSuperview() }
-
         // The update notice no longer lives in the feed — it is
         // the strip under the search row (v2.6.0).
 
@@ -7874,17 +8017,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             }
         }
 
-        if boardFilter == nil {
-            // Horizontal feed: no section headers — pinned clips
-            // still come first and carry a 📌 on their card.
-            let pinned = items.filter { $0.pinned }
-            let rest = items.filter { !$0.pinned }
-            var index = 0
-            for item in pinned { addRow(item, index: index); index += 1 }
-            for item in rest { addRow(item, index: index); index += 1 }
-        } else {
-            for (index, item) in items.enumerated() { addRow(item, index: index) }
-        }
+        // Horizontal feed: no section headers — pinned clips
+        // still come first and carry a 📌 on their card.
+        // (visibleItems already orders pinned-first with no
+        // board filter; the split keeps that order explicit
+        // at the placement point, exactly as the addRow
+        // loops it replaces did.)
+        let ordered = boardFilter == nil
+            ? items.filter { $0.pinned } + items.filter { !$0.pinned }
+            : items
+        placeCards(ordered)
         // Keyboard navigation (roadmap #2): keep the selection
         // on a visible clip — if the selected clip was filtered
         // out or deleted, fall back to the first visible one.
@@ -7937,9 +8079,106 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return ceil(CGFloat(clamped) * layout.defaultLineHeight(for: font)) + 1
     }
 
-    func addRow(_ item: ClipItem, index: Int) {
+    // Perf audit F7 round 1: place the visible cards,
+    // reusing the views whose render key is unchanged
+    // since the last placement. Until now every
+    // refreshList rebuilt every card from scratch —
+    // rowView's view allocation, constraint activation,
+    // text measurement and icon lookup, times the whole
+    // visible list, on every capture, delete, edit and
+    // sync merge. Now the common cases (one clip
+    // captured, one deleted, one edited, a sync page
+    // merged) build only the cards that are new or
+    // actually changed, move the rest, and tear down
+    // only the ones that left.
+    //
+    // Interactions, deliberately:
+    // - F1: this runs only after refreshList's
+    //   visibility gate has passed, so hidden refreshes
+    //   still defer wholesale; the diff simply spans
+    //   however many changes accumulated while hidden.
+    // - F4: kept cards keep their identifiers, so
+    //   refreshTimeLabels finds their time labels
+    //   exactly as before.
+    // - F5: a kept image card is never re-bound — its
+    //   pending thumbnail decode stays registered and
+    //   paints when it lands, as it does today; a
+    //   rebuilt card rebinds exactly as today. Reuse
+    //   can only ever register FEWER waiters than the
+    //   rebuild-everything path did.
+    // - Secret reveal: the revealed flag is in the
+    //   render key, so toggleSecretReveal's refreshList
+    //   rebuilds exactly the one card it flipped.
+    // - Theme: applyTheme sets feedForceFullRebuild;
+    //   consumed here (after the gate), it tears the
+    //   whole feed down and the placement builds fresh.
+    func placeCards(_ ordered: [ClipItem]) {
+        if feedForceFullRebuild {
+            feedForceFullRebuild = false
+            for view in listStack.arrangedSubviews {
+                listStack.removeArrangedSubview(view)
+                view.removeFromSuperview()
+            }
+            renderedCardStates = []
+        }
+        let boards = store.boards
+        let autoExpire = store.secretAutoExpireEnabled
+        let newStates = ordered.enumerated().map { index, item in
+            FeedCardState(id: item.id,
+                          key: cardRenderKey(for: item,
+                                             badge: index < 9 ? index + 1 : 0,
+                                             revealed: revealedSecretIDs.contains(item.id),
+                                             autoExpireEnabled: autoExpire,
+                                             boards: boards))
+        }
+        let diff = feedCardDiff(old: renderedCardStates, new: newStates)
+        var viewsByID: [String: NSView] = [:]
+        for view in listStack.arrangedSubviews {
+            if let id = view.identifier?.rawValue { viewsByID[id] = view }
+        }
+        // Tear down whatever the new list no longer
+        // wants. The sweep covers the diff's remove set
+        // by construction, and also clears anything on
+        // the stack the diff never knew about — the
+        // stack holds cards and nothing else, so an
+        // unidentified or unwanted view is always safe
+        // to remove here.
+        let wanted = Set(newStates.map { $0.id })
+        for view in listStack.arrangedSubviews {
+            if let id = view.identifier?.rawValue, wanted.contains(id) { continue }
+            listStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        // Place in display order. Working left to right,
+        // a view's current slot is never before the slot
+        // being filled (those already hold their final
+        // cards), so detach + insert lands it exactly;
+        // re-adding a view already at its slot is skipped.
+        for (index, item) in ordered.enumerated() {
+            let view: NSView
+            if diff.keep.contains(item.id), let kept = viewsByID[item.id] {
+                view = kept
+            } else {
+                if let stale = viewsByID[item.id] {
+                    listStack.removeArrangedSubview(stale)
+                    stale.removeFromSuperview()
+                }
+                view = makeCard(item, index: index)
+            }
+            let arranged = listStack.arrangedSubviews
+            if index < arranged.count, arranged[index] === view { continue }
+            if arranged.contains(where: { $0 === view }) {
+                listStack.removeArrangedSubview(view)
+            }
+            listStack.insertArrangedSubview(view, at: index)
+        }
+        renderedCardStates = newStates
+    }
+
+    // One fresh card, built and constrained — the
+    // placement above decides where it goes.
+    func makeCard(_ item: ClipItem, index: Int) -> NSView {
         let row = rowView(for: item, index: index)
-        listStack.addArrangedSubview(row)
         // Fixed-width cards in the horizontal feed. Height is the
         // card's own natural height — the old heightAnchor pin to
         // the stack stretched cards to full panel height and left
@@ -7966,6 +8205,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                     constant: -2 * Self.spaceFeedInset).isActive = true
         // Card borders are owned by applySelectionBorders —
         // one outline, for the selection only (v2.13.0).
+        return row
     }
 
     func sectionLabel(_ text: String) -> NSTextField {
