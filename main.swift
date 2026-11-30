@@ -1687,6 +1687,41 @@ enum SecretFamily: String {
     case highEntropy  // an unlabelled token with credential-grade entropy
 }
 
+/// Scan bounds for the secret detector (full audit
+/// 2026-11-29, axis 4.3). Detection runs synchronously
+/// inside ClipStore.insert — on the main thread, on the
+/// capture path — so its cost must not scale with the
+/// clip: a multi-megabyte paste (a log dump, a minified
+/// bundle) would otherwise pay full token, assignment
+/// and entropy scans over every character before the
+/// copy even lands. The caps sit far above any
+/// credential-bearing clip — keys and tokens are short,
+/// and env/config files, the realistic multi-credential
+/// clips, run from a few hundred bytes to a few KB — so
+/// behaviour for every realistically-sized clip is
+/// unchanged. The trade-off is explicit and accepted: a
+/// secret buried beyond the cap in a giant clip will
+/// not flag. Taxing every large copy for that case is
+/// the worse bargain.
+/// - secretScanCharacterCap: characters of clip text
+///   the detector examines (~32K is thirty-odd pages of
+///   text, an order of magnitude past a fat .env file).
+let secretScanCharacterCap = 32_768
+/// - secretEntropyTokenCharacterCap: the longest token
+///   the entropy leg will judge. Unlabelled credential
+///   tokens run 20–256 characters; 1,024 is four times
+///   the top of that range. (Labelled long credentials
+///   — JWTs — go through the known-token leg, which has
+///   no per-token cap beyond the scanned prefix.)
+let secretEntropyTokenCharacterCap = 1_024
+/// - secretBareCodeCharacterCap: the longest clip the
+///   bare-code gate will strip and count. A code is six
+///   digits plus separators — a dozen characters in
+///   practice; past this the clip is not a bare code,
+///   and skipping the gate changes nothing downstream
+///   (digits and separators match no leg anyway).
+let secretBareCodeCharacterCap = 64
+
 /// Secret detection (v2.20.0): does this clip's text look
 /// like a credential — an API key, a password, a token?
 ///
@@ -1714,21 +1749,33 @@ enum SecretFamily: String {
 /// - The entropy leg demands length, a digit, three
 ///   character classes and real entropy, and refuses
 ///   UUIDs, emails, paths, URLs and filenames outright.
+/// - The scan is BOUNDED (the caps above): only a
+///   prefix of the clip is examined and the entropy leg
+///   skips very long tokens, so a multi-megabyte copy
+///   cannot make capture pay for a full-text scan.
 func detectSecret(kind: String, text: String?) -> SecretFamily? {
     guard kind == "text", let text else { return nil }
     if clipIsLink(kind: kind, text: text) { return nil }
-    if otpCodeFromClipboard(text) != nil { return nil }
+    if text.count <= secretBareCodeCharacterCap, otpCodeFromClipboard(text) != nil { return nil }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
+    // Only the first secretScanCharacterCap characters
+    // are examined (see the caps above): every leg below
+    // works on this scanned prefix, so the detector's
+    // worst case is fixed whatever the clip's size. For
+    // any clip under the cap the scanned text is the
+    // whole trimmed clip, exactly as before.
+    let scanned = trimmed.count > secretScanCharacterCap
+        ? String(trimmed.prefix(secretScanCharacterCap)) : trimmed
     // A PEM block is unmistakable and can span lines, so
-    // it is tested against the whole text, not per token.
-    if text.contains("-----BEGIN "), text.contains("PRIVATE KEY-----") {
+    // it is tested against the scanned text, not per token.
+    if scanned.contains("-----BEGIN "), scanned.contains("PRIVATE KEY-----") {
         return .knownToken
     }
-    let tokens = trimmed.split(whereSeparator: { $0.isWhitespace })
+    let tokens = scanned.split(whereSeparator: { $0.isWhitespace })
         .map { stripTokenEdges(String($0)) }
     for token in tokens where isKnownTokenShape(token) { return .knownToken }
-    if secretAssignmentValue(in: text) != nil { return .assignment }
+    if secretAssignmentValue(in: scanned) != nil { return .assignment }
     for token in tokens where isHighEntropyToken(token) { return .highEntropy }
     return nil
 }
@@ -1954,7 +2001,9 @@ func isUUIDShape(_ token: String) -> Bool {
 /// The high-entropy leg (v2.20.0): an unlabelled token
 /// that still reads as generated credential material.
 /// The bar, all of it required unless noted:
-/// - length ≥ 20 (shorter strings are words and ids);
+/// - length ≥ 20 (shorter strings are words and ids)
+///   and ≤ secretEntropyTokenCharacterCap (longer
+///   strings are blobs, not credentials);
 /// - not an email, not a path, not a UUID, not a file
 ///   name with a known extension;
 /// - a digit, and at least three character classes —
@@ -1977,6 +2026,13 @@ func isUUIDShape(_ token: String) -> Bool {
 /// unambiguous entropy ≥ 4.6.
 func isHighEntropyToken(_ token: String) -> Bool {
     guard token.count >= 20 else { return false }
+    // Past the token cap the string is a blob, not a
+    // credential — and its entropy is the most expensive
+    // computation in the detector (a per-character count
+    // dictionary plus several full passes over the
+    // token), so it is skipped rather than computed
+    // (see the scan bounds above detectSecret).
+    guard token.count <= secretEntropyTokenCharacterCap else { return false }
     if token.contains("@") || token.contains("\\") { return false }
     if isUUIDShape(token) { return false }
     if let dot = token.lastIndex(of: ".") {
