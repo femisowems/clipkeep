@@ -577,6 +577,161 @@ struct ClipKeepTests {
         check("gate: show path skips a clean feed",
               !feedShouldRebuild(panelVisible: false, panelShowing: true, dirty: false))
 
+        // Feed card diff + render key (perf audit F7
+        // round 1) — refreshList reuses the views of
+        // cards whose render key is unchanged. The diff
+        // is the pure keep/build/remove decision; the key
+        // is the staleness guard — everything rowView
+        // renders from is in it, so a rendered change
+        // rebuilds exactly the affected card.
+        func feedState(_ id: String, _ key: String) -> FeedCardState {
+            FeedCardState(id: id, key: key)
+        }
+        let feedABC = [feedState("a", "k1"), feedState("b", "k1"), feedState("c", "k1")]
+        checkEqual("feed diff: identical lists keep everything",
+                   feedCardDiff(old: feedABC, new: feedABC),
+                   FeedCardDiff(keep: ["a", "b", "c"], build: [], remove: []))
+        checkEqual("feed diff: an appended clip builds only its own card",
+                   feedCardDiff(old: feedABC, new: feedABC + [feedState("d", "k1")]),
+                   FeedCardDiff(keep: ["a", "b", "c"], build: ["d"], remove: []))
+        checkEqual("feed diff: a prepended clip builds only its own card",
+                   feedCardDiff(old: feedABC, new: [feedState("z", "k1")] + feedABC),
+                   FeedCardDiff(keep: ["a", "b", "c"], build: ["z"], remove: []))
+        checkEqual("feed diff: a deleted middle clip is the only removal",
+                   feedCardDiff(old: feedABC, new: [feedState("a", "k1"), feedState("c", "k1")]),
+                   FeedCardDiff(keep: ["a", "c"], build: [], remove: ["b"]))
+        checkEqual("feed diff: a changed key rebuilds exactly that card",
+                   feedCardDiff(old: feedABC,
+                                new: [feedState("a", "k1"), feedState("b", "k2"), feedState("c", "k1")]),
+                   FeedCardDiff(keep: ["a", "c"], build: ["b"], remove: []))
+        checkEqual("feed diff: a pure reorder rebuilds nothing",
+                   feedCardDiff(old: feedABC,
+                                new: [feedState("c", "k1"), feedState("a", "k1"), feedState("b", "k1")]),
+                   FeedCardDiff(keep: ["a", "b", "c"], build: [], remove: []))
+        checkEqual("feed diff: full replacement builds the new, removes the old",
+                   feedCardDiff(old: feedABC, new: [feedState("x", "k1"), feedState("y", "k1")]),
+                   FeedCardDiff(keep: [], build: ["x", "y"], remove: ["a", "b", "c"]))
+        checkEqual("feed diff: empty to some builds everything",
+                   feedCardDiff(old: [], new: feedABC),
+                   FeedCardDiff(keep: [], build: ["a", "b", "c"], remove: []))
+        checkEqual("feed diff: some to empty removes everything",
+                   feedCardDiff(old: feedABC, new: []),
+                   FeedCardDiff(keep: [], build: [], remove: ["a", "b", "c"]))
+
+        // The render key itself: stable for identical
+        // inputs, and sensitive to every field rowView
+        // renders — each variant below changes exactly
+        // one rendered input of the base clip.
+        func feedItem() -> ClipItem {
+            ClipItem(id: "fk", kind: "text", text: "hello", imageFile: nil,
+                     createdAt: 100, pinned: false, filePath: nil,
+                     sourceApp: "Safari", sourceBundleID: "com.apple.Safari",
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        func renderKey(_ item: ClipItem, badge: Int = 1, revealed: Bool = false,
+                       autoExpire: Bool = true, boards: [String] = ["B1"]) -> String {
+            cardRenderKey(for: item, badge: badge, revealed: revealed,
+                          autoExpireEnabled: autoExpire, boards: boards)
+        }
+        func keyVariant(_ mutate: (inout ClipItem) -> Void) -> String {
+            var i = feedItem()
+            mutate(&i)
+            return renderKey(i)
+        }
+        let baseKey = renderKey(feedItem())
+        checkEqual("render key: identical inputs give identical keys",
+                   renderKey(feedItem()), baseKey)
+        check("render key: text change rebuilds",
+              keyVariant { $0.text = "changed" } != baseKey)
+        check("render key: pin toggle rebuilds",
+              keyVariant { $0.pinned = true } != baseKey)
+        check("render key: board change rebuilds",
+              keyVariant { $0.board = "B1" } != baseKey)
+        check("render key: boards list change rebuilds (card menus change)",
+              renderKey(feedItem(), boards: ["B1", "B2"]) != baseKey)
+        check("render key: source app change rebuilds",
+              keyVariant { $0.sourceApp = "Mail" } != baseKey)
+        check("render key: source bundle change rebuilds",
+              keyVariant { $0.sourceBundleID = "com.apple.Mail" } != baseKey)
+        check("render key: kind change rebuilds",
+              keyVariant { $0.kind = "file" } != baseKey)
+        check("render key: image file change rebuilds",
+              keyVariant { $0.imageFile = "x.png" } != baseKey)
+        check("render key: OCR text arrival rebuilds",
+              keyVariant { $0.ocrText = "found text" } != baseKey)
+        check("render key: file path change rebuilds",
+              keyVariant { $0.filePath = "/tmp/a.txt" } != baseKey)
+        check("render key: remote file name change rebuilds",
+              keyVariant { $0.remoteFileName = "a.txt" } != baseKey)
+        check("render key: link title arrival rebuilds",
+              keyVariant { $0.linkTitle = "A Title" } != baseKey)
+        check("render key: link image arrival rebuilds",
+              keyVariant { $0.linkImageFile = "p.jpg" } != baseKey)
+        check("render key: badge number change rebuilds",
+              renderKey(feedItem(), badge: 2) != baseKey)
+        check("render key: badge loss rebuilds",
+              renderKey(feedItem(), badge: 0) != baseKey)
+        var rkSecretItem = feedItem()
+        rkSecretItem.isSecret = true
+        let secretKey = renderKey(rkSecretItem)
+        check("render key: the secret flag rebuilds",
+              secretKey != baseKey)
+        check("render key: reveal rebuilds a secret card",
+              renderKey(rkSecretItem, revealed: true) != secretKey)
+        check("render key: auto-expire wording rebuilds a secret card",
+              renderKey(rkSecretItem, autoExpire: false) != secretKey)
+        check("render key: reveal state leaves ordinary cards alone",
+              renderKey(feedItem(), revealed: true) == baseKey)
+        check("render key: auto-expire leaves ordinary cards alone",
+              renderKey(feedItem(), autoExpire: false) == baseKey)
+        check("render key: createdAt is F4's label refresh, not a rebuild trigger",
+              keyVariant { $0.createdAt = 200 } == baseKey)
+        check("render key: linkChecked is never rendered, not a trigger",
+              keyVariant { $0.linkChecked = true } == baseKey)
+
+        // Scenario checks, key + diff together. The
+        // capture case: a new clip lands on top, the card
+        // it pushes off the ⌘1 badge rebuilds (its badge
+        // changed), and a card deep in the list — badge 0
+        // before and after — is kept untouched.
+        var itemA = feedItem()
+        itemA.text = "first"
+        var itemB = feedItem()
+        itemB.text = "second"
+        let captureOld = [FeedCardState(id: "a", key: renderKey(itemA, badge: 1)),
+                          FeedCardState(id: "b", key: renderKey(itemB, badge: 0))]
+        let captureNew = [FeedCardState(id: "n", key: renderKey(feedItem(), badge: 1)),
+                          FeedCardState(id: "a", key: renderKey(itemA, badge: 2)),
+                          FeedCardState(id: "b", key: renderKey(itemB, badge: 0))]
+        checkEqual("feed diff: a capture builds the new and badge-shifted cards, keeps the tail",
+                   feedCardDiff(old: captureOld, new: captureNew),
+                   FeedCardDiff(keep: ["b"], build: ["n", "a"], remove: []))
+        // A single rendered change on one clip rebuilds
+        // exactly that clip's card and keeps its
+        // neighbour — the pin toggle, an edit, the
+        // secret flag, OCR arrival and link-title
+        // arrival all ride the same key mechanism.
+        func rebuildsOnly(_ mutate: (inout ClipItem) -> Void) -> Bool {
+            var changed = feedItem()
+            mutate(&changed)
+            let old = [FeedCardState(id: "a", key: renderKey(feedItem())),
+                       FeedCardState(id: "b", key: renderKey(itemB, badge: 2))]
+            let new = [FeedCardState(id: "a", key: renderKey(changed)),
+                       FeedCardState(id: "b", key: renderKey(itemB, badge: 2))]
+            return feedCardDiff(old: old, new: new)
+                == FeedCardDiff(keep: ["b"], build: ["a"], remove: [])
+        }
+        check("feed diff: a pin toggle rebuilds only that card",
+              rebuildsOnly { $0.pinned = true })
+        check("feed diff: an edit rebuilds only that card",
+              rebuildsOnly { $0.text = "edited" })
+        check("feed diff: a secret flag rebuilds only that card",
+              rebuildsOnly { $0.isSecret = true })
+        check("feed diff: OCR arrival rebuilds only that card",
+              rebuildsOnly { $0.ocrText = "found text" })
+        check("feed diff: link-title arrival rebuilds only that card",
+              rebuildsOnly { $0.linkTitle = "A Title" })
+
         // Image capture format (perf audit F2) — the
         // representation decision behind the image pipeline:
         // already-encoded bytes are captured as offered (PNG
