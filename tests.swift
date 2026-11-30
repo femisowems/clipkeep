@@ -1057,6 +1057,39 @@ struct ClipKeepTests {
         check("not secret: empty and missing text",
               detectSecret(kind: "text", text: "   ") == nil && detectSecret(kind: "text", text: nil) == nil)
 
+        // Scan bounds (full audit 2026-11-29, axis 4.3):
+        // the detector examines only a bounded prefix of
+        // a clip, and the entropy leg skips tokens past
+        // its length cap, so a multi-megabyte copy can't
+        // make capture pay for a full-text scan. The pins:
+        // behaviour inside the bounds is unchanged, and
+        // the trade-off beyond them — a secret buried
+        // past the cap does not flag — is deliberate and
+        // documented at the caps in main.swift.
+        let capPadding = String(repeating: "the quick brown fox jumps over the lazy dog. ", count: 900)
+        check("secret cap: the padding fixture exceeds the scan cap",
+              capPadding.count > secretScanCharacterCap)
+        checkEqual("secret cap: a known token at the start of an oversized clip still flags",
+                   detectSecret(kind: "text", text: "sk-" + "proj-" + "abc123DEF456" + "ghi789JKL012" + "mno345PQR678" + "stu901" + "\n" + capPadding),
+                   .knownToken)
+        let capInnerPadding = String(repeating: "the quick brown fox jumps over the lazy dog. ", count: 450)
+        checkEqual("secret cap: an assignment inside the scanned region of an oversized clip still flags",
+                   detectSecret(kind: "text", text: capInnerPadding + "\npassword = hunter2\n" + capPadding),
+                   .assignment)
+        check("secret cap: an entropy token beyond the scanned prefix does not flag",
+              detectSecret(kind: "text", text: capPadding + " kX7vQ2mZ9pL4wR8nT3yH6sD1fG0") == nil)
+        check("not secret: ordinary large prose does not flag",
+              detectSecret(kind: "text", text: capPadding) == nil)
+        let capAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let capLongToken = String(repeating: capAlphabet, count: 32)
+        check("secret cap: the long-token fixture exceeds the entropy token cap",
+              capLongToken.count > secretEntropyTokenCharacterCap)
+        check("secret cap: a credential-entropy token longer than the token cap does not flag",
+              detectSecret(kind: "text", text: capLongToken) == nil)
+        checkEqual("secret cap: the same material under the token cap still flags",
+                   detectSecret(kind: "text", text: String(repeating: capAlphabet, count: 8)),
+                   .highEntropy)
+
         // The flag: recomputed from the clip's text, in
         // both directions — the same call insert and edit
         // save make.
