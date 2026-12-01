@@ -2074,6 +2074,35 @@ func feedShouldRebuild(panelVisible: Bool, panelShowing: Bool, dirty: Bool) -> B
     return panelShowing && dirty
 }
 
+/// The panel's bottom-edge y (v2.20.2): the visible
+/// frame's bottom, lifted clear of an auto-hidden bottom
+/// Dock by the Dock's shown height (tile + ~26pt of
+/// background and edge gap) plus 8pt of air. A permanently
+/// visible Dock is already excluded from the visible
+/// frame, and a side Dock needs no lift, so both keep the
+/// plain anchor.
+///
+/// The lift is CLAMPED so the panel's top edge can never
+/// pass the screen's top edge. Before v2.20.2 the lift
+/// trusted the Dock's tile size without a bound: a bad
+/// tilesize value parks the panel entirely off-screen
+/// while the window still reports itself visible, and
+/// every "Open ClipKeep" then fronts a window nobody can
+/// see. With the clamp, the worst a bad value can do is
+/// sit the panel flush with the top of the screen —
+/// wrong-looking, but visible and recoverable.
+func panelOriginY(screenMinY: CGFloat, screenMaxY: CGFloat, visibleMinY: CGFloat,
+                  dockOrientation: String, dockAutohide: Bool, dockTileSize: Double,
+                  panelHeight: CGFloat) -> CGFloat {
+    var y = visibleMinY
+    if dockOrientation == "bottom", dockAutohide {
+        let tile: CGFloat = dockTileSize > 0 ? CGFloat(dockTileSize) : 48
+        y = max(y, screenMinY + tile + 34)
+    }
+    let topLimit = max(screenMinY, screenMaxY - panelHeight)
+    return min(y, topLimit)
+}
+
 /// One card's render key (perf audit F7 round 1,
 /// Nov 30, 2026): a canonical string over EVERY input
 /// rowView renders from, so two states with the same key
@@ -6618,27 +6647,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     private func defaultPanelFrame() -> NSRect {
         if let screen = NSScreen.main {
             let f = screen.frame, vf = screen.visibleFrame
-            var y = vf.minY
             // An auto-hidden Dock is NOT excluded from the visible
             // frame, so a bottom-anchored panel sits flush with
             // the screen's bottom edge and the Dock slides in over
             // its bottom strip — since v2.15.3 let a card fill the
             // feed, the tallest card's footer ended up a couple of
-            // points from the Dock icons (v2.15.4). When the Dock
-            // lives on the bottom edge and auto-hides, lift the
-            // panel by the Dock's shown height plus a small air
-            // gap. A permanently visible Dock is already excluded
-            // from vf, and a side Dock needs no lift, so both keep
-            // the plain anchor.
+            // points from the Dock icons (v2.15.4). The lift (and
+            // its clamp) lives in panelOriginY.
             let dock = UserDefaults(suiteName: "com.apple.dock")
-            if (dock?.string(forKey: "orientation") ?? "bottom") == "bottom",
-               dock?.bool(forKey: "autohide") ?? false {
-                let rawTile = dock?.double(forKey: "tilesize") ?? 0
-                let tile: CGFloat = rawTile > 0 ? CGFloat(rawTile) : 48
-                // Shown height is roughly the tile plus ~26pt of
-                // background padding and edge gap; add 8pt of air.
-                y = max(y, f.minY + tile + 34)
-            }
+            let y = panelOriginY(screenMinY: f.minY, screenMaxY: f.maxY,
+                                 visibleMinY: vf.minY,
+                                 dockOrientation: dock?.string(forKey: "orientation") ?? "bottom",
+                                 dockAutohide: dock?.bool(forKey: "autohide") ?? false,
+                                 dockTileSize: dock?.double(forKey: "tilesize") ?? 0,
+                                 panelHeight: defaultPanelHeight)
             return NSRect(x: f.minX, y: y, width: f.width, height: defaultPanelHeight)
         }
         return NSRect(x: 0, y: 0, width: 1100, height: defaultPanelHeight)
@@ -10160,6 +10182,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     @objc func openPanel() {
         if panel.isVisible {
+            // Re-pin the fixed frame before fronting
+            // (v2.20.2): a panel that reports visible but
+            // sits off-screen would otherwise be fronted
+            // invisibly forever — this makes the menu's
+            // Open self-healing.
+            applyFixedPanelFrame()
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {
@@ -10185,12 +10213,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // the Sync view is a mode, not a place the panel
             // remembers being in.
             if syncOpen { setSyncView(open: false) }
-            // Perf audit F1: the panel is not on screen yet at
-            // this call, so say it is showing — the gate then
-            // rebuilds only if the feed went dirty while hidden.
-            refreshList(panelShowing: true)
+            // v2.20.2: the window orders front BEFORE the
+            // feed rebuild. Until now refreshList ran first,
+            // so anything that went wrong inside a rebuild
+            // on a real history — an AppKit exception, which
+            // AppKit then swallows during event dispatch —
+            // ate the open whole: the app stayed alive, the
+            // menu and Settings kept working, and the panel
+            // simply never appeared (Femi's Dec 1, 2026
+            // report). With the window up first, the rebuild
+            // runs on screen — the condition the v2.15.6
+            // note below says always rendered correctly —
+            // and the worst a rebuild can do is leave the
+            // feed stale, never invisible. The F1 gate
+            // passes via panelVisible now that the panel is
+            // on screen (panelShowing still covers the call
+            // if the visible flag has not landed yet).
             applyFixedPanelFrame()
             panel.makeKeyAndOrderFront(nil)
+            refreshList(panelShowing: true)
             // Stage Manager can clamp the frame as the panel
             // appears in its stage; if it did, re-apply the fixed
             // frame once, asynchronously (never synchronously from
@@ -10200,22 +10241,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 if self.panel.frame != self.defaultPanelFrame() {
                     self.applyFixedPanelFrame()
                 }
-                // First-show rebuild (v2.15.6): the refreshList
-                // above runs before the window is on screen, so on
-                // the FIRST open after a launch the rows are built
-                // and measured against frames that don't exist yet
-                // — Femi's Nov 18 screenshot showed the result:
-                // unselected cards with the header band pushed
-                // ~62pt down and the row stretched, while every
-                // later rebuild (filter toggles) rendered fine.
-                // Rebuilding once the panel is actually displayed
-                // reproduces that known-good state.
-                // v2.18.1: only the first open needs it — the
-                // frames it measures against exist from then on,
-                // and on later opens the identical second rebuild
-                // was pure delay (finding F1). If first-open
-                // cards ever render mis-measured again, this gate
-                // is the first suspect.
+                // First-show rebuild (v2.15.6): on the FIRST
+                // open after a launch the rows were once built
+                // and measured against frames that didn't exist
+                // yet — Femi's Nov 18 screenshot showed the
+                // result: unselected cards with the header band
+                // pushed ~62pt down and the row stretched, while
+                // every later rebuild (filter toggles) rendered
+                // fine. Since v2.20.2 the refreshList above runs
+                // with the window already on screen, so this
+                // second rebuild is a settle pass kept for
+                // safety; v2.18.1 gates it to the first open
+                // only — on later opens the identical second
+                // rebuild was pure delay (finding F1). If
+                // first-open cards ever render mis-measured
+                // again, this gate is the first suspect.
                 if !self.hasShownPanelOnce {
                     self.hasShownPanelOnce = true
                     self.refreshList()

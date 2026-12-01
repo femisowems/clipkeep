@@ -577,6 +577,41 @@ struct ClipKeepTests {
         check("gate: show path skips a clean feed",
               !feedShouldRebuild(panelVisible: false, panelShowing: true, dirty: false))
 
+        // Panel origin Y (v2.20.2) — the fixed frame's
+        // bottom edge: the visible frame's bottom, lifted
+        // clear of an auto-hidden bottom Dock, with the
+        // lift clamped so the panel's top edge can never
+        // pass the screen's top edge. Screen 0..900,
+        // panel 520 tall, so the clamp ceiling is 380.
+        checkEqual("panel y: visible bottom Dock keeps the visible-frame anchor",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 64,
+                                dockOrientation: "bottom", dockAutohide: false,
+                                dockTileSize: 48, panelHeight: 520), 64)
+        checkEqual("panel y: auto-hidden bottom Dock lifts by tile + 34",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 0,
+                                dockOrientation: "bottom", dockAutohide: true,
+                                dockTileSize: 48, panelHeight: 520), 82)
+        checkEqual("panel y: missing tile size falls back to 48",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 0,
+                                dockOrientation: "bottom", dockAutohide: true,
+                                dockTileSize: 0, panelHeight: 520), 82)
+        checkEqual("panel y: a huge tile size is clamped to the screen top",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 0,
+                                dockOrientation: "bottom", dockAutohide: true,
+                                dockTileSize: 10000, panelHeight: 520), 380)
+        checkEqual("panel y: side Dock never lifts",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 0,
+                                dockOrientation: "left", dockAutohide: true,
+                                dockTileSize: 48, panelHeight: 520), 0)
+        checkEqual("panel y: a screen shorter than the panel anchors at its bottom",
+                   panelOriginY(screenMinY: 0, screenMaxY: 400, visibleMinY: 0,
+                                dockOrientation: "bottom", dockAutohide: true,
+                                dockTileSize: 48, panelHeight: 520), 0)
+        checkEqual("panel y: a raised visible frame is respected when it beats the lift",
+                   panelOriginY(screenMinY: 0, screenMaxY: 900, visibleMinY: 100,
+                                dockOrientation: "bottom", dockAutohide: true,
+                                dockTileSize: 48, panelHeight: 520), 100)
+
         // Feed card diff + render key (perf audit F7
         // round 1) — refreshList reuses the views of
         // cards whose render key is unchanged. The diff
