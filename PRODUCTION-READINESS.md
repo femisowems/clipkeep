@@ -85,9 +85,15 @@ plus the ROADMAP.
     F3 search haystack / one-pass counts / popups on change
     (PR #8), F5 byte-budgeted thumbnail cache + background decode
     (PR #9), F9 pull-merge index / one-pass outbox drain / one
-    rebuild per sync cycle (PR #10). Remaining: F7 card reuse —
-    construction cost verified, scroll cost only suspected; needs
-    an Instruments before/after on Femi's Mac before building.
+    rebuild per sync cycle (PR #10). F7's verified half landed
+    Nov 30, 2026 as round 1 (PR #16, shipped in v2.20.1):
+    incremental refresh — a render-key diff keeps unchanged cards
+    instead of rebuilding the whole feed. Femi declined the
+    Instruments before/after; the scroll-cost question stays open
+    only if the panel still feels heavy on v2.20.1, in which case
+    the remaining suspect is rendering/compositing. The same day,
+    the full audit's uncapped-detector finding was closed (PR #15,
+    also v2.20.1): the scan is bounded to a 32,768-char prefix.
     Two minor same-pattern leftovers noted in PR #10 (batch-prep
     per-id drain, conflict-adoption linear lookup).
 11. [ ] **Signing & notarization** — DECISION OWED (Femi): the app is
