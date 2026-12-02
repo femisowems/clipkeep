@@ -4520,6 +4520,90 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // shows the panel (and, on a fresh launch, the intro),
         // which is what clicking an app icon promises.
         openPanel()
+
+        // Feed probe (Dec 2, 2026): a hidden self-test for
+        // clean-room CI runs — see runFeedProbe. Inert
+        // unless the launch arguments carry the flag.
+        if ProcessInfo.processInfo.arguments.contains("--feed-probe") {
+            runFeedProbe()
+        }
+    }
+
+    // MARK: Feed probe (clean-room self-test)
+    //
+    // Launched with --feed-probe (the GitHub Actions
+    // workflow_dispatch run does this on a fresh macOS
+    // runner), the app seeds four known clips through the
+    // same store.insert every capture funnels through,
+    // closes and reopens the panel the way a user does,
+    // then writes a state report and renders of the feed
+    // to ~/clipkeep-probe/ and exits. It exists because
+    // the Dec 2, 2026 blank feed could not be reproduced
+    // or ruled out from source alone: this produces the
+    // arranged-card evidence from a machine that has
+    // never run ClipKeep, with no human in the loop.
+    // Normal launches never take this path.
+    func runFeedProbe() {
+        let now = Date().timeIntervalSince1970
+        func seed(_ id: String, _ kind: String, _ text: String, _ age: TimeInterval) -> ClipItem {
+            ClipItem(id: id, kind: kind, text: text, imageFile: nil,
+                     createdAt: now - age, pinned: false, filePath: nil,
+                     sourceApp: "Probe", sourceBundleID: "io.starterdev.clipkeep.probe",
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        store.insert(seed("probe-1", "text", "Probe clip one — plain text from the clean room.", 30))
+        store.insert(seed("probe-2", "text", "https://example.com/probe", 20))
+        store.insert(seed("probe-3", "text", "Second probe clip — a longer piece of text, so the card body has something to wrap across a couple of lines in the feed.", 10))
+        store.insert(seed("probe-4", "color", "#E4572E", 0))
+        // The launch already opened the panel on an empty
+        // store; close and reopen so the seeded feed goes
+        // through the exact user open path.
+        if panel.isVisible { togglePanel() }
+        openPanel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { exit(2) }
+            var lines: [String] = []
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+            lines.append("ClipKeep feed probe — version \(version)")
+            lines.append("store items: \(store.items.count)")
+            let visible = visibleItems()
+            lines.append("visible items: \(visible.count) (\(visible.map { $0.id }.joined(separator: ", ")))")
+            lines.append("rendered card states: \(renderedCardStates.count)")
+            if listStack != nil {
+                let arranged = listStack.arrangedSubviews
+                lines.append("arranged subviews: \(arranged.count)")
+                for (i, view) in arranged.enumerated() {
+                    let f = view.frame
+                    lines.append("  [\(i)] id=\(view.identifier?.rawValue ?? "nil") frame=(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.size.width))x\(Int(f.size.height))) alpha=\(String(format: "%.2f", view.alphaValue)) hidden=\(view.isHidden)")
+                }
+                lines.append("placement verified: \(feedPlacementVerified(arrangedIDs: arranged.map { $0.identifier?.rawValue ?? "" }, desiredIDs: visible.map { $0.id }))")
+                lines.append("stack bounds: \(Int(listStack.bounds.width))x\(Int(listStack.bounds.height))")
+            } else {
+                lines.append("listStack is nil")
+            }
+            lines.append("panel visible: \(panel?.isVisible ?? false)")
+            if let pf = panel?.frame {
+                lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
+            }
+            let report = lines.joined(separator: "\n")
+            print(report)
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? report.write(to: dir.appendingPathComponent("report.txt"), atomically: true, encoding: .utf8)
+            func png(of view: NSView?) -> Data? {
+                guard let view, view.bounds.width > 0, view.bounds.height > 0,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                return rep.representation(using: .png, properties: [:])
+            }
+            if listStack != nil, let data = png(of: listStack) {
+                try? data.write(to: dir.appendingPathComponent("feed.png"))
+            }
+            if let data = png(of: panel?.contentView) {
+                try? data.write(to: dir.appendingPathComponent("panel.png"))
+            }
+            exit(0)
+        }
     }
 
     // Clicking the app's icon (Apps grid, Finder, Dock) while
