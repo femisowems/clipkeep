@@ -8082,6 +8082,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     func refreshList(panelShowing: Bool = false) {
         guard listStack != nil else { return }
+        probeStage("refresh-enter")
         // Drop stack entries whose clips are gone. The Paste
         // Stack is app state, not feed UI — the ⌃⌥⌘V hotkey
         // drains it while the panel is hidden — so the prune
@@ -8113,6 +8114,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // above. Placement itself is self-verifying now
         // (see placeCards).
         feedDirty = false
+        probeStage("refresh-past-gate")
         rebuildBoardPopup()
         rebuildAppPopup()
         stackBar.isHidden = stackIDs.isEmpty
@@ -8201,7 +8203,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let ordered = boardFilter == nil
             ? items.filter { $0.pinned } + items.filter { !$0.pinned }
             : items
+        probeStage("refresh-before-place")
         placeCards(ordered)
+        probeStage("refresh-after-place")
         // Keyboard navigation (roadmap #2): keep the selection
         // on a visible clip — if the selected clip was filtered
         // out or deleted, fall back to the first visible one.
@@ -8222,6 +8226,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // sort shell, empty state) must not resurrect the
         // feed underneath it.
         if syncOpen { applySyncBodyVisibility() }
+        probeStage("refresh-exit")
     }
 
     // Deterministic height for a wrapping card label (v2.15.5).
@@ -8295,6 +8300,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     //   a full fresh build, logged, if the stack does
     //   not hold exactly the desired cards.
     func placeCards(_ ordered: [ClipItem]) {
+        probeStage("place-enter")
         if feedForceFullRebuild {
             feedForceFullRebuild = false
             for view in listStack.arrangedSubviews {
@@ -8386,6 +8392,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // never an empty panel.
         if !feedPlacementVerified(arrangedIDs: arrangedIDs(), desiredIDs: desiredIDs) {
             NSLog("ClipKeep: feed placement self-heal fired (wanted \(desiredIDs.count) cards)")
+            probeStage("place-selfheal")
             for view in listStack.arrangedSubviews {
                 listStack.removeArrangedSubview(view)
                 view.removeFromSuperview()
@@ -8395,6 +8402,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             }
         }
         renderedCardStates = newStates
+        probeStage("place-exit")
     }
 
     // One fresh card, built and constrained — the
@@ -10430,8 +10438,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // on screen (panelShowing still covers the call
             // if the visible flag has not landed yet).
             applyFixedPanelFrame()
+            probeStage("toggle-after-frame")
             panel.makeKeyAndOrderFront(nil)
+            probeStage("toggle-after-front")
             refreshList(panelShowing: true)
+            probeStage("toggle-after-refresh")
             // Stage Manager can clamp the frame as the panel
             // appears in its stage; if it did, re-apply the fixed
             // frame once, asynchronously (never synchronously from
@@ -10473,6 +10484,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // Opening the panel is a sync trigger when the
             // last cycle is stale (the engine decides).
             syncEngine.notePanelOpened()
+            probeStage("toggle-exit")
         }
     }
 
