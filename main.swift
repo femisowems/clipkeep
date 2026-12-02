@@ -8203,7 +8203,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let ordered = boardFilter == nil
             ? items.filter { $0.pinned } + items.filter { !$0.pinned }
             : items
-        probeStage("refresh-before-place")
+        probeStage("refresh-items-\(items.count)-ordered-\(ordered.count)")
         placeCards(ordered)
         probeStage("refresh-after-place")
         // Keyboard navigation (roadmap #2): keep the selection
@@ -8300,7 +8300,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     //   a full fresh build, logged, if the stack does
     //   not hold exactly the desired cards.
     func placeCards(_ ordered: [ClipItem]) {
-        probeStage("place-enter")
+        probeStage("place-enter-\(ordered.count)-\(String(ordered.map { $0.id }.joined(separator: ",").prefix(300)))")
         if feedForceFullRebuild {
             feedForceFullRebuild = false
             for view in listStack.arrangedSubviews {
@@ -8320,6 +8320,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                              boards: boards))
         }
         let diff = feedCardDiff(old: renderedCardStates, new: newStates)
+        probeStage("place-diff-keep\(diff.keep.count)-build\(diff.build.count)-remove\(diff.remove.count)")
         var viewsByID: [String: NSView] = [:]
         for view in listStack.arrangedSubviews {
             if let id = view.identifier?.rawValue { viewsByID[id] = view }
@@ -8335,15 +8336,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         for (index, item) in ordered.enumerated() {
             if diff.keep.contains(item.id), let kept = viewsByID[item.id] {
                 desired.append(kept)
+                probeStage("place-kept-\(item.id)")
             } else {
                 if let stale = viewsByID[item.id] {
                     listStack.removeArrangedSubview(stale)
                     stale.removeFromSuperview()
                     viewsByID[item.id] = nil
                 }
-                desired.append(makeCard(item, index: index))
+                let built = makeCard(item, index: index)
+                probeStage("place-built-\(item.id)")
+                desired.append(built)
             }
         }
+        probeStage("place-after-build")
         // Sweep whatever the new list no longer wants:
         // anything arranged that is not in the desired set
         // leaves the hierarchy. The stack holds cards and
@@ -8355,6 +8360,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             listStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
+        probeStage("place-after-sweep")
         // Reconcile the arrangement in one pass (v2.20.3):
         // if the arranged order already matches the
         // desired list, nothing moves; otherwise the
@@ -8381,6 +8387,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 listStack.addArrangedSubview(view)
             }
         }
+        probeStage("place-after-reconcile")
         // Postcondition (v2.20.3): the stack must now hold
         // exactly the desired cards, in order. If it does
         // not — whatever AppKit just did — this refresh
@@ -8408,6 +8415,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // One fresh card, built and constrained — the
     // placement above decides where it goes.
     func makeCard(_ item: ClipItem, index: Int) -> NSView {
+        probeStage("card-enter-\(item.id)-\(item.kind)")
         let row = rowView(for: item, index: index)
         // Fixed-width cards in the horizontal feed. Height is the
         // card's own natural height — the old heightAnchor pin to
@@ -8435,6 +8443,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                     constant: -2 * Self.spaceFeedInset).isActive = true
         // Card borders are owned by applySelectionBorders —
         // one outline, for the selection only (v2.13.0).
+        probeStage("card-exit-\(item.id)")
         return row
     }
 
