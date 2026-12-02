@@ -19,7 +19,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         run: |
-          ./ClipKeep.app/Contents/MacOS/ClipKeep --feed-probe &
+          mkdir -p ~/clipkeep-probe
+          ./ClipKeep.app/Contents/MacOS/ClipKeep --feed-probe > ~/clipkeep-probe/app-output.txt 2>&1 &
           PROBE_PID=$!
           for i in $(seq 1 60); do
             if ! kill -0 $PROBE_PID 2>/dev/null; then break; fi
