@@ -653,6 +653,23 @@ struct ClipKeepTests {
                    feedCardDiff(old: feedABC, new: []),
                    FeedCardDiff(keep: [], build: [], remove: ["a", "b", "c"]))
 
+        // Placement postcondition (v2.20.3) — placeCards
+        // trusts its reconciliation only when the arranged
+        // ids are exactly the desired ids, in order; any
+        // mismatch is what fires the self-heal fallback.
+        check("placement verified: identical order verifies",
+              feedPlacementVerified(arrangedIDs: ["a", "b", "c"], desiredIDs: ["a", "b", "c"]))
+        check("placement verified: two empty lists verify",
+              feedPlacementVerified(arrangedIDs: [], desiredIDs: []))
+        check("placement verified: a reorder does not verify",
+              !feedPlacementVerified(arrangedIDs: ["c", "a", "b"], desiredIDs: ["a", "b", "c"]))
+        check("placement verified: a missing card does not verify",
+              !feedPlacementVerified(arrangedIDs: ["a", "c"], desiredIDs: ["a", "b", "c"]))
+        check("placement verified: an extra card does not verify",
+              !feedPlacementVerified(arrangedIDs: ["a", "b", "c", "d"], desiredIDs: ["a", "b", "c"]))
+        check("placement verified: an unidentified card does not verify",
+              !feedPlacementVerified(arrangedIDs: ["a", "", "c"], desiredIDs: ["a", "b", "c"]))
+
         // The render key itself: stable for identical
         // inputs, and sensitive to every field rowView
         // renders — each variant below changes exactly

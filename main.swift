@@ -2231,6 +2231,17 @@ func feedCardDiff(old: [FeedCardState], new: [FeedCardState]) -> FeedCardDiff {
     return diff
 }
 
+/// The placement postcondition (v2.20.3): the feed's
+/// arranged cards are exactly the desired clips, in
+/// order — compared by the clip ids the cards carry as
+/// their identifiers. placeCards checks this after
+/// reconciling the arrangement, and again before it
+/// trusts the result; a mismatch is what triggers the
+/// self-heal fallback there.
+func feedPlacementVerified(arrangedIDs: [String], desiredIDs: [String]) -> Bool {
+    arrangedIDs == desiredIDs
+}
+
 /// Which pasteboard representation an image copy is captured
 /// from (perf audit F2, Nov 27, 2026): the already-encoded
 /// bytes, exactly as offered — PNG first (lossless, and what
@@ -7960,6 +7971,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             feedDirty = true
             return
         }
+        // v2.20.3: the dirty flag is consumed now, not at
+        // the end of the rebuild. Held to the end, any
+        // failure inside the rebuild left it set — and
+        // because the show path rebuilds only when dirty,
+        // the next open retried the identical work and
+        // failed identically: the wedge half of the
+        // Dec 2, 2026 blank-feed report. Consuming it up
+        // front cannot lose a needed rebuild: while the
+        // panel is visible every call rebuilds anyway,
+        // and hidden mutations re-mark it via the guard
+        // above. Placement itself is self-verifying now
+        // (see placeCards).
+        feedDirty = false
         rebuildBoardPopup()
         rebuildAppPopup()
         stackBar.isHidden = stackIDs.isEmpty
@@ -8069,7 +8093,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // sort shell, empty state) must not resurrect the
         // feed underneath it.
         if syncOpen { applySyncBodyVisibility() }
-        feedDirty = false
     }
 
     // Deterministic height for a wrapping card label (v2.15.5).
@@ -8134,6 +8157,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // - Theme: applyTheme sets feedForceFullRebuild;
     //   consumed here (after the gate), it tears the
     //   whole feed down and the placement builds fresh.
+    // - v2.20.3: the placement below no longer shuffles
+    //   views with detach + insert-at-index against the
+    //   mutating stack (the Dec 2, 2026 blank-feed
+    //   bisect's prime suspect). It builds the desired
+    //   view list, reconciles the arrangement in one
+    //   pass, and verifies the result — falling back to
+    //   a full fresh build, logged, if the stack does
+    //   not hold exactly the desired cards.
     func placeCards(_ ordered: [ClipItem]) {
         if feedForceFullRebuild {
             feedForceFullRebuild = false
@@ -8158,41 +8189,81 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         for view in listStack.arrangedSubviews {
             if let id = view.identifier?.rawValue { viewsByID[id] = view }
         }
-        // Tear down whatever the new list no longer
-        // wants. The sweep covers the diff's remove set
-        // by construction, and also clears anything on
-        // the stack the diff never knew about — the
-        // stack holds cards and nothing else, so an
-        // unidentified or unwanted view is always safe
-        // to remove here.
-        let wanted = Set(newStates.map { $0.id })
-        for view in listStack.arrangedSubviews {
-            if let id = view.identifier?.rawValue, wanted.contains(id) { continue }
-            listStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        // Place in display order. Working left to right,
-        // a view's current slot is never before the slot
-        // being filled (those already hold their final
-        // cards), so detach + insert lands it exactly;
-        // re-adding a view already at its slot is skipped.
+        // Build the desired view list first (v2.20.3): a
+        // kept card contributes its existing view — no
+        // construction, which is where F7's saving lives —
+        // and only a new or changed card is built. A stale
+        // view whose key changed is torn down here, before
+        // the arrangement is touched.
+        var desired: [NSView] = []
+        desired.reserveCapacity(ordered.count)
         for (index, item) in ordered.enumerated() {
-            let view: NSView
             if diff.keep.contains(item.id), let kept = viewsByID[item.id] {
-                view = kept
+                desired.append(kept)
             } else {
                 if let stale = viewsByID[item.id] {
                     listStack.removeArrangedSubview(stale)
                     stale.removeFromSuperview()
+                    viewsByID[item.id] = nil
                 }
-                view = makeCard(item, index: index)
+                desired.append(makeCard(item, index: index))
             }
-            let arranged = listStack.arrangedSubviews
-            if index < arranged.count, arranged[index] === view { continue }
-            if arranged.contains(where: { $0 === view }) {
+        }
+        // Sweep whatever the new list no longer wants:
+        // anything arranged that is not in the desired set
+        // leaves the hierarchy. The stack holds cards and
+        // nothing else, so an unidentified or unwanted
+        // view is always safe to remove here.
+        let desiredSet = Set(desired.map { ObjectIdentifier($0) })
+        for view in listStack.arrangedSubviews {
+            if desiredSet.contains(ObjectIdentifier(view)) { continue }
+            listStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        // Reconcile the arrangement in one pass (v2.20.3):
+        // if the arranged order already matches the
+        // desired list, nothing moves; otherwise the
+        // ARRANGEMENT (not the views) is rebuilt — detach
+        // all, re-add in order. v2.20.1's placement instead
+        // interleaved detach + insert-at-index against a
+        // stack mutating underneath it; on Femi's Mac the
+        // feed came up empty on every open of v2.20.1 and
+        // v2.20.2 — counts and empty state correct, a full
+        // relaunch no cure (Dec 2, 2026; Loom review 19) —
+        // and that sequencing is the bisect's prime
+        // suspect, so it is gone. Rebuilding an arrangement
+        // costs no card construction, so F7's saving is
+        // intact.
+        let desiredIDs = ordered.map { $0.id }
+        func arrangedIDs() -> [String] {
+            listStack.arrangedSubviews.map { $0.identifier?.rawValue ?? "" }
+        }
+        if !feedPlacementVerified(arrangedIDs: arrangedIDs(), desiredIDs: desiredIDs) {
+            for view in listStack.arrangedSubviews {
                 listStack.removeArrangedSubview(view)
             }
-            listStack.insertArrangedSubview(view, at: index)
+            for view in desired {
+                listStack.addArrangedSubview(view)
+            }
+        }
+        // Postcondition (v2.20.3): the stack must now hold
+        // exactly the desired cards, in order. If it does
+        // not — whatever AppKit just did — this refresh
+        // falls back to building every card fresh, the
+        // pre-F7 behaviour, and logs the moment, so the
+        // root cause can be named from Console evidence
+        // instead of another silent blank feed. A bad
+        // placement can now cost one slower refresh,
+        // never an empty panel.
+        if !feedPlacementVerified(arrangedIDs: arrangedIDs(), desiredIDs: desiredIDs) {
+            NSLog("ClipKeep: feed placement self-heal fired (wanted \(desiredIDs.count) cards)")
+            for view in listStack.arrangedSubviews {
+                listStack.removeArrangedSubview(view)
+                view.removeFromSuperview()
+            }
+            for (index, item) in ordered.enumerated() {
+                listStack.addArrangedSubview(makeCard(item, index: index))
+            }
         }
         renderedCardStates = newStates
     }
