@@ -21,11 +21,20 @@ jobs:
         run: |
           ./ClipKeep.app/Contents/MacOS/ClipKeep --feed-probe &
           PROBE_PID=$!
-          for i in $(seq 1 90); do
+          for i in $(seq 1 60); do
             if ! kill -0 $PROBE_PID 2>/dev/null; then break; fi
             sleep 1
           done
-          kill $PROBE_PID 2>/dev/null || true
+          if kill -0 $PROBE_PID 2>/dev/null; then
+            echo "--- probe still running after 60s; sampling ---"
+            sample $PROBE_PID 3 -file ~/clipkeep-probe/sample.txt || true
+            ps -o pid,stat,etime,command -p $PROBE_PID || true
+            kill $PROBE_PID || true
+          fi
+          echo "--- probe dir ---"
+          ls -la ~/clipkeep-probe/ || echo "NO PROBE DIR"
+          echo "--- stage ---"
+          cat ~/clipkeep-probe/stage.txt || echo "NO STAGE FILE"
           echo "--- probe report ---"
           cat ~/clipkeep-probe/report.txt || echo "NO REPORT WRITTEN"
       - name: Upload feed probe results
