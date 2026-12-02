@@ -8197,6 +8197,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // the arrangement is touched.
         var desired: [NSView] = []
         desired.reserveCapacity(ordered.count)
+        var builtRows: [NSView] = []
         for (index, item) in ordered.enumerated() {
             if diff.keep.contains(item.id), let kept = viewsByID[item.id] {
                 desired.append(kept)
@@ -8206,7 +8207,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                     stale.removeFromSuperview()
                     viewsByID[item.id] = nil
                 }
-                desired.append(makeCard(item, index: index))
+                let built = makeCard(item, index: index)
+                builtRows.append(built)
+                desired.append(built)
             }
         }
         // Sweep whatever the new list no longer wants:
@@ -8262,14 +8265,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 view.removeFromSuperview()
             }
             for (index, item) in ordered.enumerated() {
-                listStack.addArrangedSubview(makeCard(item, index: index))
+                let fresh = makeCard(item, index: index)
+                listStack.addArrangedSubview(fresh)
+                applyCardHeightCap(fresh)
             }
+        }
+        // Height caps for this refresh's new cards (see
+        // makeCard): applied only now, with the cards
+        // arranged in the stack — and skipped for any
+        // card the self-heal fallback above just replaced
+        // (the fallback caps its own as it adds them).
+        for row in builtRows where listStack.arrangedSubviews.contains(row) {
+            applyCardHeightCap(row)
         }
         renderedCardStates = newStates
     }
 
     // One fresh card, built and constrained — the
     // placement above decides where it goes.
+    //
+    // The height cap is NOT applied here. It anchors the
+    // card to the scroll view's clip view, and activating
+    // a constraint whose anchors have no common ancestor
+    // raises NSGenericException. placeCards builds cards
+    // BEFORE arranging them (F7's build-first shape), so
+    // a card here is still detached: from v2.20.1 to
+    // v2.20.3 this activation threw on the first card of
+    // every refresh, AppKit swallowed the exception, the
+    // rebuild unwound, and the feed came up blank on
+    // every open — counts and empty state correct, tabs
+    // with no clips unaffected (the Dec 2, 2026
+    // blank-feed root cause, proven by the clean-room CI
+    // probe: "Unable to activate constraint with anchors
+    // purge-pin.height and NSClipView.height because
+    // they have no common ancestor"). The pre-F7 addRow
+    // added the row to the stack first, which is why it
+    // worked. The cap lives in applyCardHeightCap now,
+    // called once the card is arranged.
     func makeCard(_ item: ClipItem, index: Int) -> NSView {
         let row = rowView(for: item, index: index)
         // Fixed-width cards in the horizontal feed. Height is the
@@ -8277,28 +8309,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // the stack stretched cards to full panel height and left
         // them mostly blank inside (the other mood in the demo).
         row.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        // …but natural height gets a hard cap (v2.11.0): in Femi's
-        // Nov 18 screenshot, two cards ballooned to ~1.5× the
-        // tallest honest card — empty in the middle, footers sunk
-        // to the bottom — while their neighbours stayed compact.
-        // Honest heights top out around 285pt (image cards), so
-        // the cap sits just above that; the wrapping labels also
-        // carry preferredMaxLayoutWidth now (see rowView), which
-        // keeps their fitting heights honest in the first place.
-        // v2.15.3: the fixed 312 cap became the feed's own height.
-        // Femi: mid-length clips were cut off on the card and the
-        // capped card + feed insets could exceed the viewport, so
-        // the panel scrolled vertically. The cap is now the clip
-        // view's height minus the feed insets — a card may use
-        // every point the panel has, the document can never be
-        // taller than the viewport (no vertical scroll, ever),
-        // and the anti-balloon guard still holds: no card can
-        // exceed what is actually visible.
-        row.heightAnchor.constraint(lessThanOrEqualTo: scrollView.contentView.heightAnchor,
-                                    constant: -2 * Self.spaceFeedInset).isActive = true
         // Card borders are owned by applySelectionBorders —
         // one outline, for the selection only (v2.13.0).
         return row
+    }
+
+    // The card height cap (v2.11.0): natural height gets
+    // a hard cap — in Femi's Nov 18 screenshot, two cards
+    // ballooned to ~1.5× the tallest honest card, empty
+    // in the middle, footers sunk to the bottom, while
+    // their neighbours stayed compact. Honest heights
+    // top out around 285pt (image cards), so the cap
+    // sits just above that; the wrapping labels also
+    // carry preferredMaxLayoutWidth now (see rowView),
+    // which keeps their fitting heights honest in the
+    // first place. v2.15.3: the fixed 312 cap became the
+    // feed's own height — the clip view's height minus
+    // the feed insets — so a card may use every point
+    // the panel has, the document can never be taller
+    // than the viewport (no vertical scroll, ever), and
+    // the anti-balloon guard still holds.
+    //
+    // Call ONLY with the card already arranged in the
+    // feed: the constraint anchors the card to the clip
+    // view, and activating it while the card is detached
+    // raises (see makeCard).
+    func applyCardHeightCap(_ row: NSView) {
+        row.heightAnchor.constraint(lessThanOrEqualTo: scrollView.contentView.heightAnchor,
+                                    constant: -2 * Self.spaceFeedInset).isActive = true
     }
 
     func sectionLabel(_ text: String) -> NSTextField {
