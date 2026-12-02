@@ -32,6 +32,8 @@ jobs:
             ps -o pid,stat,etime,command -p $PROBE_PID || true
             kill $PROBE_PID || true
           fi
+          log show --last 5m --predicate 'process == "ClipKeep"' --style compact > ~/clipkeep-probe/unified-log.txt 2>&1 || true
+          grep -i -m 10 "exception" ~/clipkeep-probe/unified-log.txt || true
           echo "--- probe dir ---"
           ls -la ~/clipkeep-probe/ || echo "NO PROBE DIR"
           echo "--- stage ---"
