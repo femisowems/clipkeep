@@ -303,6 +303,11 @@ final class ClipStore {
         fileURL = baseDir.appendingPathComponent("history.json")
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         load()
+        // One-time secret rescan (v2.20.5): history that
+        // predates detection gets its flags corrected
+        // before anything — trim, seeding, the panel —
+        // reads them. See rescanSecretFlagsIfNeeded.
+        rescanSecretFlagsIfNeeded()
         // Age sweep (v2.19.0): time passes while the app is
         // closed, so clips can cross the retention window with
         // no capture to trigger a trim — prune once at launch.
@@ -392,6 +397,65 @@ final class ClipStore {
         // and skip it.
         for i in items.indices { items[i].refreshSearchHaystack() }
         tombstones = Self.purgedTombstones(decoded.tombstones, now: Date().timeIntervalSince1970)
+    }
+
+    // One-time secret rescan (v2.20.5). Detection began
+    // at insert the day v2.20.0 shipped, so every clip
+    // captured before then carries isSecret = false —
+    // and first-sync seeding trusts that flag
+    // (syncSeedEligible), which means a legacy API key
+    // would have uploaded as an ordinary clip the first
+    // time its owner signed in. This pass re-runs the
+    // detector over the loaded history once, behind a
+    // marker, and scrubs any tombstone whose text
+    // detects as secret: a deleted secret's full text
+    // otherwise sits in history.json for the tombstone's
+    // whole 30 days (the wire record was already
+    // scrubbed — syncScrubbedForDelete — the local file
+    // was the remaining copy). Runs in init, right after
+    // load and before the launch trim, so a newly
+    // flagged secret immediately joins the same
+    // auto-expire rules as any other.
+    private func rescanSecretFlagsIfNeeded() {
+        let marker = "ClipKeepSecretRescanV1Done"
+        guard !defaults.bool(forKey: marker) else { return }
+        let result = Self.rescanSecretFlags(items: items, tombstones: tombstones,
+                                            detectionEnabled: secretDetectionEnabled)
+        items = result.items
+        tombstones = result.tombstones
+        defaults.set(true, forKey: marker)
+        if result.changed { save() }
+    }
+
+    // The rescan as a pure transform, so the suite can
+    // drive it: live clips are re-flagged through the
+    // same gated refresh insert and edit-save use;
+    // tombstones are re-flagged too, and a tombstone
+    // that lands on secret is replaced by its scrubbed
+    // copy (identity and deletion time kept — sync
+    // still needs them; content goes).
+    static func rescanSecretFlags(items: [ClipItem], tombstones: [ClipItem],
+                                  detectionEnabled: Bool)
+        -> (items: [ClipItem], tombstones: [ClipItem], changed: Bool) {
+        var items = items
+        var tombstones = tombstones
+        var changed = false
+        for i in items.indices {
+            let before = items[i].isSecret
+            items[i].refreshSecretFlag(detectionEnabled: detectionEnabled)
+            if items[i].isSecret != before { changed = true }
+        }
+        for i in tombstones.indices {
+            tombstones[i].refreshSecretFlag(detectionEnabled: detectionEnabled)
+            if tombstones[i].isSecret {
+                let scrubbed = syncScrubbedForDelete(tombstones[i])
+                if scrubbed.text != tombstones[i].text || scrubbed.ocrText != tombstones[i].ocrText {
+                    tombstones[i] = scrubbed
+                    changed = true
+                }
+            }
+        }
+        return (items, tombstones, changed)
     }
 
     // Saving used to encode the ENTIRE history and write it on
@@ -489,7 +553,14 @@ final class ClipStore {
     // image file still goes away now (each device keeps its own).
     func recordTombstone(_ item: ClipItem, at time: Double = Date().timeIntervalSince1970) {
         tombstones.removeAll { $0.id == item.id }
-        tombstones.insert(item.tombstoned(at: time), at: 0)
+        // A secret's tombstone is stored scrubbed
+        // (v2.20.5): the push path already scrubbed the
+        // wire record, but the local copy kept the full
+        // text in history.json for the tombstone's whole
+        // 30 days. Identity and timing stay — deletion
+        // propagation and last-writer-wins need them.
+        let stone = item.isSecret ? syncScrubbedForDelete(item) : item
+        tombstones.insert(stone.tombstoned(at: time), at: 0)
     }
 
     // Stamp a live clip as changed (pin, board, edit) so sync's
@@ -515,7 +586,10 @@ final class ClipStore {
     // updatedAt already IS the deletion time.
     func applyRemoteDeletion(_ tombstone: ClipItem) {
         tombstones.removeAll { $0.id == tombstone.id }
-        tombstones.insert(tombstone, at: 0)
+        // Stored scrubbed when the deleted clip was a
+        // secret (v2.20.5) — the same rule recordTombstone
+        // applies to local deletes.
+        tombstones.insert(tombstone.isSecret ? syncScrubbedForDelete(tombstone) : tombstone, at: 0)
         if let local = items.first(where: { $0.id == tombstone.id }) {
             deleteImageFile(of: local)
         }
@@ -3171,6 +3245,16 @@ func clipItem(from record: SyncClipRecord) -> ClipItem {
     // here, so a remote version can never be searched by
     // its predecessor's text.
     item.refreshSearchHaystack()
+    // And with its secret flag re-evaluated (v2.20.5):
+    // the sending device should never have uploaded a
+    // secret, but a build from before detection could
+    // have. Flagged here, the clip is masked locally
+    // like any secret, and if its id is ever pushed it
+    // takes the scrubbed-delete path (syncPushAction),
+    // so the cloud copy is removed rather than the
+    // content re-uploaded. The gate is the same Detect
+    // toggle the local flag points read.
+    item.refreshSecretFlag(detectionEnabled: UserDefaults.standard.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true)
     return item
 }
 
