@@ -1242,10 +1242,16 @@ func colorFromHex(_ hex: String) -> NSColor? {
 
 // A colour written out as text: the WHOLE string must be the
 // literal, so a sentence mentioning a colour stays text. Accepts
-// #RGB, #RRGGBB, #RRGGBBFF, rgb(r, g, b), rgba(r, g, b, 1),
-// hsl(h, s%, l%) and hsla(h, s%, l%, 1) — a translucent colour
+// #RGB, #RRGGBB, #RRGGBBFF, a bare RRGGBB (below), rgb(r, g, b),
+// rgba(r, g, b, 1), hsl(h, s%, l%), hsla(h, s%, l%, 1) and the
+// CSS Color 4 forms hwb(), lab() and lch() — a translucent colour
 // stays text, because colour clips store an opaque hex and
 // would misrepresent it.
+//
+// A bare RRGGBB (no '#') must mix at least one digit with at
+// least one A–F letter: "D0E562" is a colour, but "123456" stays
+// text (far more likely a sign-in code) and so does "decade"
+// (a word that happens to be hex-shaped).
 func colorFromLiteral(_ raw: String) -> NSColor? {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.hasPrefix("#") {
@@ -1260,6 +1266,10 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
             return colorFromHex("#" + String(digits.prefix(6)))
         }
         return digits.count == 6 ? colorFromHex(s) : nil
+    }
+    if s.count == 6, s.allSatisfy({ $0.isHexDigit }),
+       s.contains(where: { $0.isNumber }), s.contains(where: { $0.isLetter }) {
+        return colorFromHex(s)
     }
     let lower = s.lowercased()
     let isHSLA = lower.hasPrefix("hsla(")
@@ -1296,6 +1306,33 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
         }
         return NSColor(srgbRed: CGFloat(r + m), green: CGFloat(g + m), blue: CGFloat(b + m), alpha: 1)
     }
+    if lower.hasPrefix("hwb(") {
+        guard s.hasSuffix(")") else { return nil }
+        guard let t = colorFunctionTokens(String(s.dropFirst(4).dropLast())), t.values.count == 3,
+              let hDeg = cssHueDegrees(t.values[0]),
+              let w = cssPercent(t.values[1]), let b = cssPercent(t.values[2]),
+              opaqueAlpha(t.alpha) else { return nil }
+        return colorFromHWB(h: hDeg, w: w, b: b)
+    }
+    let isLCH = lower.hasPrefix("lch(")
+    if isLCH || lower.hasPrefix("lab(") {
+        guard s.hasSuffix(")") else { return nil }
+        guard let t = colorFunctionTokens(String(s.dropFirst(4).dropLast())), t.values.count == 3,
+              let l = labLightness(t.values[0]), opaqueAlpha(t.alpha) else { return nil }
+        let a: Double, b: Double
+        if isLCH {
+            guard let c = Double(t.values[1]), c >= 0,
+                  let hDeg = cssHueDegrees(t.values[2]) else { return nil }
+            let rad = hDeg * Double.pi / 180
+            a = c * cos(rad); b = c * sin(rad)
+        } else {
+            guard let av = Double(t.values[1]), let bv = Double(t.values[2]),
+                  (-200...200).contains(av), (-200...200).contains(bv) else { return nil }
+            a = av; b = bv
+        }
+        let rgb = srgbComponentsFromLab(l: l, a: a, b: b)
+        return NSColor(srgbRed: CGFloat(rgb.r), green: CGFloat(rgb.g), blue: CGFloat(rgb.b), alpha: 1)
+    }
     let isRGBA = lower.hasPrefix("rgba(")
     guard isRGBA || lower.hasPrefix("rgb("), s.hasSuffix(")") else { return nil }
     let inner = s.dropFirst(isRGBA ? 5 : 4).dropLast()
@@ -1310,6 +1347,98 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
         guard let a = Double(parts[3]), a == 1 else { return nil }
     }
     return NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1)
+}
+
+// Splits a CSS colour function's arguments: commas become
+// spaces, and an alpha after '/' (or a trailing 4th value in
+// the comma form) is separated out. Nil on malformed shapes.
+func colorFunctionTokens(_ inner: String) -> (values: [String], alpha: String?)? {
+    let parts = inner.replacingOccurrences(of: ",", with: " ")
+        .split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    if let slash = parts.firstIndex(of: "/") {
+        guard parts.count == slash + 2, slash >= 1 else { return nil }
+        return (Array(parts[..<slash]), parts[slash + 1])
+    }
+    if parts.count == 4 { return (Array(parts.prefix(3)), parts[3]) }
+    guard parts.count == 3 else { return nil }
+    return (parts, nil)
+}
+
+// A hue angle: a bare number of degrees, or one with a "deg"
+// suffix. Other CSS angle units are not accepted.
+func cssHueDegrees(_ p: String) -> Double? {
+    if p.hasSuffix("deg") { return Double(p.dropLast(3)) }
+    return Double(p)
+}
+
+// A percentage argument as a 0...1 fraction.
+func cssPercent(_ p: String) -> Double? {
+    guard p.hasSuffix("%"), let v = Double(p.dropLast()), (0...100).contains(v) else { return nil }
+    return v / 100
+}
+
+// LAB lightness: a percentage or a bare 0...100 number.
+func labLightness(_ p: String) -> Double? {
+    if p.hasSuffix("%") { return cssPercent(p).map { $0 * 100 } }
+    guard let v = Double(p), (0...100).contains(v) else { return nil }
+    return v
+}
+
+// An optional alpha argument counts only when fully opaque —
+// the same rule the hex/rgb/hsl forms apply.
+func opaqueAlpha(_ a: String?) -> Bool {
+    guard let a else { return true }
+    if a.hasSuffix("%") { return Double(a.dropLast()) == 100 }
+    return Double(a) == 1
+}
+
+// HWB (CSS Color 4) → sRGB: the pure hue scaled toward white
+// and black; when whiteness + blackness reach 1 the colour is
+// the grey between them.
+func colorFromHWB(h hDeg: Double, w: Double, b: Double) -> NSColor {
+    let sector = ((hDeg.truncatingRemainder(dividingBy: 360) + 360)
+        .truncatingRemainder(dividingBy: 360)) / 60
+    let x = 1 - abs(sector.truncatingRemainder(dividingBy: 2) - 1)
+    var r = 0.0, g = 0.0, bl = 0.0
+    switch sector {
+    case 0..<1: r = 1; g = x
+    case 1..<2: r = x; g = 1
+    case 2..<3: g = 1; bl = x
+    case 3..<4: g = x; bl = 1
+    case 4..<5: r = x; bl = 1
+    default: r = 1; bl = x
+    }
+    if w + b >= 1 {
+        let gray = w / (w + b)
+        return NSColor(srgbRed: CGFloat(gray), green: CGFloat(gray), blue: CGFloat(gray), alpha: 1)
+    }
+    let f = 1 - w - b
+    return NSColor(srgbRed: CGFloat(r * f + w), green: CGFloat(g * f + w),
+                   blue: CGFloat(bl * f + w), alpha: 1)
+}
+
+// CIE LAB → sRGB under the D65 reference white — the white
+// point the common colour converters use, so a value copied
+// from one lands on the colour it showed. (CSS Color 4 defines
+// lab() against D50 instead; the two differ by a few points per
+// channel at most.) Out-of-gamut results clamp to the nearest
+// displayable colour rather than failing.
+func srgbComponentsFromLab(l: Double, a: Double, b: Double) -> (r: Double, g: Double, b: Double) {
+    let fy = (l + 16) / 116
+    func finv(_ t: Double) -> Double {
+        let d = 6.0 / 29.0
+        return t > d ? t * t * t : 3 * d * d * (t - 16.0 / 116.0)
+    }
+    let x = 0.95047 * finv(fy + a / 500)
+    let y = finv(fy)
+    let z = 1.08883 * finv(fy - b / 200)
+    func gamma(_ c: Double) -> Double {
+        let v = c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055
+        return min(1, max(0, v))
+    }
+    return (gamma(3.2406 * x - 1.5372 * y - 0.4986 * z),
+            gamma(-0.9689 * x + 1.8758 * y + 0.0415 * z),
+            gamma(0.0557 * x - 0.2040 * y + 1.0570 * z))
 }
 
 func rgbString(from color: NSColor) -> String {
