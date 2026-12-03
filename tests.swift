@@ -112,6 +112,26 @@ struct ClipKeepTests {
         check("colour: translucent hex rejected", colorFromLiteral("#FF800080") == nil)
         check("colour: translucent rgba rejected", colorFromLiteral("rgba(255, 0, 0, 0.5)") == nil)
         check("colour: a sentence stays text", colorFromLiteral("the colour #FF8000 is nice") == nil)
+        checkEqual("colour: bare RRGGBB round-trips",
+                   colorFromLiteral("D0E562").map { hexString(from: $0) }, "#D0E562")
+        check("colour: bare digits stay text (sign-in code guard)", colorFromLiteral("123456") == nil)
+        check("colour: bare hex-shaped word stays text", colorFromLiteral("decade") == nil)
+        check("colour: bare letters-only stays text", colorFromLiteral("FFFFFF") == nil)
+        // The new CSS forms are graded against the same colour the
+        // converter showed for D0E562, within a couple of points
+        // per channel (its LAB/LCH/HWB readouts are rounded).
+        func nearD0E562(_ c: NSColor?) -> Bool {
+            guard let c else { return false }
+            return abs(c.redComponent * 255 - 208) <= 2
+                && abs(c.greenComponent * 255 - 229) <= 2
+                && abs(c.blueComponent * 255 - 98) <= 2
+        }
+        check("colour: hwb() parses", nearD0E562(colorFromLiteral("hwb(70 38% 10%)")))
+        check("colour: hwb() comma form parses", nearD0E562(colorFromLiteral("hwb(70, 38%, 10%)")))
+        check("colour: lab() parses", nearD0E562(colorFromLiteral("lab(87% -25 60)")))
+        check("colour: lch() parses", nearD0E562(colorFromLiteral("lch(87% 65 112)")))
+        check("colour: translucent lab rejected", colorFromLiteral("lab(87% -25 60 / 0.5)") == nil)
+        check("colour: translucent hwb rejected", colorFromLiteral("hwb(70 38% 10% / 50%)") == nil)
         checkEqual("colour: rgbString format",
                    rgbString(from: colorFromHex("#0080FF")!), "rgb(0, 128, 255)")
 
