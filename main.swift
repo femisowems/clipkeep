@@ -303,6 +303,11 @@ final class ClipStore {
         fileURL = baseDir.appendingPathComponent("history.json")
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         load()
+        // One-time secret rescan (v2.20.5): history that
+        // predates detection gets its flags corrected
+        // before anything — trim, seeding, the panel —
+        // reads them. See rescanSecretFlagsIfNeeded.
+        rescanSecretFlagsIfNeeded()
         // Age sweep (v2.19.0): time passes while the app is
         // closed, so clips can cross the retention window with
         // no capture to trigger a trim — prune once at launch.
@@ -392,6 +397,65 @@ final class ClipStore {
         // and skip it.
         for i in items.indices { items[i].refreshSearchHaystack() }
         tombstones = Self.purgedTombstones(decoded.tombstones, now: Date().timeIntervalSince1970)
+    }
+
+    // One-time secret rescan (v2.20.5). Detection began
+    // at insert the day v2.20.0 shipped, so every clip
+    // captured before then carries isSecret = false —
+    // and first-sync seeding trusts that flag
+    // (syncSeedEligible), which means a legacy API key
+    // would have uploaded as an ordinary clip the first
+    // time its owner signed in. This pass re-runs the
+    // detector over the loaded history once, behind a
+    // marker, and scrubs any tombstone whose text
+    // detects as secret: a deleted secret's full text
+    // otherwise sits in history.json for the tombstone's
+    // whole 30 days (the wire record was already
+    // scrubbed — syncScrubbedForDelete — the local file
+    // was the remaining copy). Runs in init, right after
+    // load and before the launch trim, so a newly
+    // flagged secret immediately joins the same
+    // auto-expire rules as any other.
+    private func rescanSecretFlagsIfNeeded() {
+        let marker = "ClipKeepSecretRescanV1Done"
+        guard !defaults.bool(forKey: marker) else { return }
+        let result = Self.rescanSecretFlags(items: items, tombstones: tombstones,
+                                            detectionEnabled: secretDetectionEnabled)
+        items = result.items
+        tombstones = result.tombstones
+        defaults.set(true, forKey: marker)
+        if result.changed { save() }
+    }
+
+    // The rescan as a pure transform, so the suite can
+    // drive it: live clips are re-flagged through the
+    // same gated refresh insert and edit-save use;
+    // tombstones are re-flagged too, and a tombstone
+    // that lands on secret is replaced by its scrubbed
+    // copy (identity and deletion time kept — sync
+    // still needs them; content goes).
+    static func rescanSecretFlags(items: [ClipItem], tombstones: [ClipItem],
+                                  detectionEnabled: Bool)
+        -> (items: [ClipItem], tombstones: [ClipItem], changed: Bool) {
+        var items = items
+        var tombstones = tombstones
+        var changed = false
+        for i in items.indices {
+            let before = items[i].isSecret
+            items[i].refreshSecretFlag(detectionEnabled: detectionEnabled)
+            if items[i].isSecret != before { changed = true }
+        }
+        for i in tombstones.indices {
+            tombstones[i].refreshSecretFlag(detectionEnabled: detectionEnabled)
+            if tombstones[i].isSecret {
+                let scrubbed = syncScrubbedForDelete(tombstones[i])
+                if scrubbed.text != tombstones[i].text || scrubbed.ocrText != tombstones[i].ocrText {
+                    tombstones[i] = scrubbed
+                    changed = true
+                }
+            }
+        }
+        return (items, tombstones, changed)
     }
 
     // Saving used to encode the ENTIRE history and write it on
@@ -489,7 +553,14 @@ final class ClipStore {
     // image file still goes away now (each device keeps its own).
     func recordTombstone(_ item: ClipItem, at time: Double = Date().timeIntervalSince1970) {
         tombstones.removeAll { $0.id == item.id }
-        tombstones.insert(item.tombstoned(at: time), at: 0)
+        // A secret's tombstone is stored scrubbed
+        // (v2.20.5): the push path already scrubbed the
+        // wire record, but the local copy kept the full
+        // text in history.json for the tombstone's whole
+        // 30 days. Identity and timing stay — deletion
+        // propagation and last-writer-wins need them.
+        let stone = item.isSecret ? syncScrubbedForDelete(item) : item
+        tombstones.insert(stone.tombstoned(at: time), at: 0)
     }
 
     // Stamp a live clip as changed (pin, board, edit) so sync's
@@ -515,7 +586,10 @@ final class ClipStore {
     // updatedAt already IS the deletion time.
     func applyRemoteDeletion(_ tombstone: ClipItem) {
         tombstones.removeAll { $0.id == tombstone.id }
-        tombstones.insert(tombstone, at: 0)
+        // Stored scrubbed when the deleted clip was a
+        // secret (v2.20.5) — the same rule recordTombstone
+        // applies to local deletes.
+        tombstones.insert(tombstone.isSecret ? syncScrubbedForDelete(tombstone) : tombstone, at: 0)
         if let local = items.first(where: { $0.id == tombstone.id }) {
             deleteImageFile(of: local)
         }
@@ -1168,10 +1242,16 @@ func colorFromHex(_ hex: String) -> NSColor? {
 
 // A colour written out as text: the WHOLE string must be the
 // literal, so a sentence mentioning a colour stays text. Accepts
-// #RGB, #RRGGBB, #RRGGBBFF, rgb(r, g, b), rgba(r, g, b, 1),
-// hsl(h, s%, l%) and hsla(h, s%, l%, 1) — a translucent colour
+// #RGB, #RRGGBB, #RRGGBBFF, a bare RRGGBB (below), rgb(r, g, b),
+// rgba(r, g, b, 1), hsl(h, s%, l%), hsla(h, s%, l%, 1) and the
+// CSS Color 4 forms hwb(), lab() and lch() — a translucent colour
 // stays text, because colour clips store an opaque hex and
 // would misrepresent it.
+//
+// A bare RRGGBB (no '#') must mix at least one digit with at
+// least one A–F letter: "D0E562" is a colour, but "123456" stays
+// text (far more likely a sign-in code) and so does "decade"
+// (a word that happens to be hex-shaped).
 func colorFromLiteral(_ raw: String) -> NSColor? {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.hasPrefix("#") {
@@ -1186,6 +1266,10 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
             return colorFromHex("#" + String(digits.prefix(6)))
         }
         return digits.count == 6 ? colorFromHex(s) : nil
+    }
+    if s.count == 6, s.allSatisfy({ $0.isHexDigit }),
+       s.contains(where: { $0.isNumber }), s.contains(where: { $0.isLetter }) {
+        return colorFromHex(s)
     }
     let lower = s.lowercased()
     let isHSLA = lower.hasPrefix("hsla(")
@@ -1222,6 +1306,33 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
         }
         return NSColor(srgbRed: CGFloat(r + m), green: CGFloat(g + m), blue: CGFloat(b + m), alpha: 1)
     }
+    if lower.hasPrefix("hwb(") {
+        guard s.hasSuffix(")") else { return nil }
+        guard let t = colorFunctionTokens(String(s.dropFirst(4).dropLast())), t.values.count == 3,
+              let hDeg = cssHueDegrees(t.values[0]),
+              let w = cssPercent(t.values[1]), let b = cssPercent(t.values[2]),
+              opaqueAlpha(t.alpha) else { return nil }
+        return colorFromHWB(h: hDeg, w: w, b: b)
+    }
+    let isLCH = lower.hasPrefix("lch(")
+    if isLCH || lower.hasPrefix("lab(") {
+        guard s.hasSuffix(")") else { return nil }
+        guard let t = colorFunctionTokens(String(s.dropFirst(4).dropLast())), t.values.count == 3,
+              let l = labLightness(t.values[0]), opaqueAlpha(t.alpha) else { return nil }
+        let a: Double, b: Double
+        if isLCH {
+            guard let c = Double(t.values[1]), c >= 0,
+                  let hDeg = cssHueDegrees(t.values[2]) else { return nil }
+            let rad = hDeg * Double.pi / 180
+            a = c * cos(rad); b = c * sin(rad)
+        } else {
+            guard let av = Double(t.values[1]), let bv = Double(t.values[2]),
+                  (-200...200).contains(av), (-200...200).contains(bv) else { return nil }
+            a = av; b = bv
+        }
+        let rgb = srgbComponentsFromLab(l: l, a: a, b: b)
+        return NSColor(srgbRed: CGFloat(rgb.r), green: CGFloat(rgb.g), blue: CGFloat(rgb.b), alpha: 1)
+    }
     let isRGBA = lower.hasPrefix("rgba(")
     guard isRGBA || lower.hasPrefix("rgb("), s.hasSuffix(")") else { return nil }
     let inner = s.dropFirst(isRGBA ? 5 : 4).dropLast()
@@ -1236,6 +1347,98 @@ func colorFromLiteral(_ raw: String) -> NSColor? {
         guard let a = Double(parts[3]), a == 1 else { return nil }
     }
     return NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1)
+}
+
+// Splits a CSS colour function's arguments: commas become
+// spaces, and an alpha after '/' (or a trailing 4th value in
+// the comma form) is separated out. Nil on malformed shapes.
+func colorFunctionTokens(_ inner: String) -> (values: [String], alpha: String?)? {
+    let parts = inner.replacingOccurrences(of: ",", with: " ")
+        .split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    if let slash = parts.firstIndex(of: "/") {
+        guard parts.count == slash + 2, slash >= 1 else { return nil }
+        return (Array(parts[..<slash]), parts[slash + 1])
+    }
+    if parts.count == 4 { return (Array(parts.prefix(3)), parts[3]) }
+    guard parts.count == 3 else { return nil }
+    return (parts, nil)
+}
+
+// A hue angle: a bare number of degrees, or one with a "deg"
+// suffix. Other CSS angle units are not accepted.
+func cssHueDegrees(_ p: String) -> Double? {
+    if p.hasSuffix("deg") { return Double(p.dropLast(3)) }
+    return Double(p)
+}
+
+// A percentage argument as a 0...1 fraction.
+func cssPercent(_ p: String) -> Double? {
+    guard p.hasSuffix("%"), let v = Double(p.dropLast()), (0...100).contains(v) else { return nil }
+    return v / 100
+}
+
+// LAB lightness: a percentage or a bare 0...100 number.
+func labLightness(_ p: String) -> Double? {
+    if p.hasSuffix("%") { return cssPercent(p).map { $0 * 100 } }
+    guard let v = Double(p), (0...100).contains(v) else { return nil }
+    return v
+}
+
+// An optional alpha argument counts only when fully opaque —
+// the same rule the hex/rgb/hsl forms apply.
+func opaqueAlpha(_ a: String?) -> Bool {
+    guard let a else { return true }
+    if a.hasSuffix("%") { return Double(a.dropLast()) == 100 }
+    return Double(a) == 1
+}
+
+// HWB (CSS Color 4) → sRGB: the pure hue scaled toward white
+// and black; when whiteness + blackness reach 1 the colour is
+// the grey between them.
+func colorFromHWB(h hDeg: Double, w: Double, b: Double) -> NSColor {
+    let sector = ((hDeg.truncatingRemainder(dividingBy: 360) + 360)
+        .truncatingRemainder(dividingBy: 360)) / 60
+    let x = 1 - abs(sector.truncatingRemainder(dividingBy: 2) - 1)
+    var r = 0.0, g = 0.0, bl = 0.0
+    switch sector {
+    case 0..<1: r = 1; g = x
+    case 1..<2: r = x; g = 1
+    case 2..<3: g = 1; bl = x
+    case 3..<4: g = x; bl = 1
+    case 4..<5: r = x; bl = 1
+    default: r = 1; bl = x
+    }
+    if w + b >= 1 {
+        let gray = w / (w + b)
+        return NSColor(srgbRed: CGFloat(gray), green: CGFloat(gray), blue: CGFloat(gray), alpha: 1)
+    }
+    let f = 1 - w - b
+    return NSColor(srgbRed: CGFloat(r * f + w), green: CGFloat(g * f + w),
+                   blue: CGFloat(bl * f + w), alpha: 1)
+}
+
+// CIE LAB → sRGB under the D65 reference white — the white
+// point the common colour converters use, so a value copied
+// from one lands on the colour it showed. (CSS Color 4 defines
+// lab() against D50 instead; the two differ by a few points per
+// channel at most.) Out-of-gamut results clamp to the nearest
+// displayable colour rather than failing.
+func srgbComponentsFromLab(l: Double, a: Double, b: Double) -> (r: Double, g: Double, b: Double) {
+    let fy = (l + 16) / 116
+    func finv(_ t: Double) -> Double {
+        let d = 6.0 / 29.0
+        return t > d ? t * t * t : 3 * d * d * (t - 16.0 / 116.0)
+    }
+    let x = 0.95047 * finv(fy + a / 500)
+    let y = finv(fy)
+    let z = 1.08883 * finv(fy - b / 200)
+    func gamma(_ c: Double) -> Double {
+        let v = c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055
+        return min(1, max(0, v))
+    }
+    return (gamma(3.2406 * x - 1.5372 * y - 0.4986 * z),
+            gamma(-0.9689 * x + 1.8758 * y + 0.0415 * z),
+            gamma(0.0557 * x - 0.2040 * y + 1.0570 * z))
 }
 
 func rgbString(from color: NSColor) -> String {
@@ -3171,6 +3374,16 @@ func clipItem(from record: SyncClipRecord) -> ClipItem {
     // here, so a remote version can never be searched by
     // its predecessor's text.
     item.refreshSearchHaystack()
+    // And with its secret flag re-evaluated (v2.20.5):
+    // the sending device should never have uploaded a
+    // secret, but a build from before detection could
+    // have. Flagged here, the clip is masked locally
+    // like any secret, and if its id is ever pushed it
+    // takes the scrubbed-delete path (syncPushAction),
+    // so the cloud copy is removed rather than the
+    // content re-uploaded. The gate is the same Detect
+    // toggle the local flag points read.
+    item.refreshSecretFlag(detectionEnabled: UserDefaults.standard.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true)
     return item
 }
 

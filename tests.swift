@@ -112,6 +112,26 @@ struct ClipKeepTests {
         check("colour: translucent hex rejected", colorFromLiteral("#FF800080") == nil)
         check("colour: translucent rgba rejected", colorFromLiteral("rgba(255, 0, 0, 0.5)") == nil)
         check("colour: a sentence stays text", colorFromLiteral("the colour #FF8000 is nice") == nil)
+        checkEqual("colour: bare RRGGBB round-trips",
+                   colorFromLiteral("D0E562").map { hexString(from: $0) }, "#D0E562")
+        check("colour: bare digits stay text (sign-in code guard)", colorFromLiteral("123456") == nil)
+        check("colour: bare hex-shaped word stays text", colorFromLiteral("decade") == nil)
+        check("colour: bare letters-only stays text", colorFromLiteral("FFFFFF") == nil)
+        // The new CSS forms are graded against the same colour the
+        // converter showed for D0E562, within a couple of points
+        // per channel (its LAB/LCH/HWB readouts are rounded).
+        func nearD0E562(_ c: NSColor?) -> Bool {
+            guard let c else { return false }
+            return abs(c.redComponent * 255 - 208) <= 2
+                && abs(c.greenComponent * 255 - 229) <= 2
+                && abs(c.blueComponent * 255 - 98) <= 2
+        }
+        check("colour: hwb() parses", nearD0E562(colorFromLiteral("hwb(70 38% 10%)")))
+        check("colour: hwb() comma form parses", nearD0E562(colorFromLiteral("hwb(70, 38%, 10%)")))
+        check("colour: lab() parses", nearD0E562(colorFromLiteral("lab(87% -25 60)")))
+        check("colour: lch() parses", nearD0E562(colorFromLiteral("lch(87% 65 112)")))
+        check("colour: translucent lab rejected", colorFromLiteral("lab(87% -25 60 / 0.5)") == nil)
+        check("colour: translucent hwb rejected", colorFromLiteral("hwb(70 38% 10% / 50%)") == nil)
         checkEqual("colour: rgbString format",
                    rgbString(from: colorFromHex("#0080FF")!), "rgb(0, 128, 255)")
 
@@ -1377,6 +1397,42 @@ struct ClipKeepTests {
                                         deviceID: "dev-1", deleted: true)
         check("sync secret: the scrubbed delete record carries no text",
               scrubbedRecord.deleted && scrubbedRecord.text == nil)
+
+        // The secret-flag gap (v2.20.5): pulled records
+        // are re-evaluated on arrival, local tombstones
+        // of secrets are stored scrubbed, and history
+        // from before detection is rescanned once.
+        let pulledSecret = clipItem(from: wireRecord(id: "w-sec", text: "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0"))
+        check("sync secret: a pulled secret-looking record lands flagged", pulledSecret.isSecret)
+        let pulledPlain = clipItem(from: wireRecord(id: "w-plain", text: "ordinary pulled text"))
+        check("sync secret: a pulled ordinary record lands unflagged", !pulledPlain.isSecret)
+
+        let stoneStore = ClipStore()
+        var doomedSecret = freshClip("sec-doomed", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        doomedSecret.isSecret = true
+        stoneStore.recordTombstone(doomedSecret, at: 900)
+        let secretStone = stoneStore.tombstones.first { $0.id == "sec-doomed" }
+        check("sync secret: a secret's local tombstone is stored scrubbed",
+              secretStone?.text == nil && secretStone?.isSecret == true && secretStone?.updatedAt == 900)
+        stoneStore.recordTombstone(freshClip("sec-plain-stone", "ordinary text"), at: 901)
+        check("sync secret: an ordinary tombstone keeps its text",
+              stoneStore.tombstones.first { $0.id == "sec-plain-stone" }?.text == "ordinary text")
+
+        var legacyItem = freshClip("sec-legacy", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        legacyItem.isSecret = false
+        var legacyStone = freshClip("sec-legacy-stone", "kX7vQ2mZ9pL4wR8nT3yH6sD1fG0")
+        legacyStone.isSecret = false
+        let rescan = ClipStore.rescanSecretFlags(items: [legacyItem, plainItem],
+                                                 tombstones: [legacyStone],
+                                                 detectionEnabled: true)
+        check("rescan: a legacy secret is flagged and the pass reports a change",
+              rescan.changed && rescan.items[0].isSecret && !rescan.items[1].isSecret)
+        check("rescan: a legacy secret tombstone is flagged and scrubbed",
+              rescan.tombstones[0].isSecret && rescan.tombstones[0].text == nil)
+        let rescanOff = ClipStore.rescanSecretFlags(items: [legacyItem], tombstones: [],
+                                                    detectionEnabled: false)
+        check("rescan: detection off leaves flags untouched",
+              !rescanOff.changed && !rescanOff.items[0].isSecret)
 
         // Auto-expire decisions: 24-hour sweep and
         // after-paste, both gated by the toggle and both
