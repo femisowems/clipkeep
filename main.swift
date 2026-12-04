@@ -4834,7 +4834,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // never run ClipKeep, with no human in the loop.
     // Normal launches never take this path.
     var feedProbeDumped = false
-    var filmFrames: [CGImage] = []
+    var filmFrames: [Data] = []
     var filmError: String?
     var filmBytes = 0
 
@@ -5013,7 +5013,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let view = panel?.contentView, view.bounds.width > 0,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)
-        if let image = rep.cgImage { filmFrames.append(image) }
+        // Frames are stored as PNG data, not the rep's
+        // CGImage: the rep's image carries AppKit's flipped
+        // geometry, which came out rotated 180° when drawn
+        // raw into the encoder's pixel buffers (first film,
+        // Dec 4, 2026). A PNG round-trip yields a standard
+        // image whose orientation every consumer handles
+        // the same way.
+        if let data = rep.representation(using: .png, properties: [:]) {
+            filmFrames.append(data)
+        }
+    }
+
+    private func filmImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     private func finishFilm() {
@@ -5036,8 +5050,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // Encode frames as an H.264 MP4 at a fixed 12 fps.
     // Returns nil on success, an error string on failure —
     // the film is evidence, never a reason to fail the probe.
-    private func encodeFilm(frames: [CGImage], to url: URL, fps: Int32 = 12) -> String? {
-        guard let first = frames.first else { return "no frames" }
+    private func encodeFilm(frames: [Data], to url: URL, fps: Int32 = 12) -> String? {
+        guard let firstData = frames.first, let first = filmImage(from: firstData) else { return "no frames" }
         let w = filmEvenDimension(first.width)
         let h = filmEvenDimension(first.height)
         guard w > 0, h > 0 else { return "bad frame size \(first.width)x\(first.height)" }
@@ -5063,7 +5077,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard writer.startWriting() else { return "start: \(writer.error?.localizedDescription ?? "unknown")" }
         writer.startSession(atSourceTime: .zero)
         var index: Int64 = 0
-        for frame in frames {
+        for frameData in frames {
+            guard let frame = filmImage(from: frameData) else { return "a frame failed to decode" }
             while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
             guard let pool = adaptor.pixelBufferPool else { return "no pixel buffer pool" }
             var raw: CVPixelBuffer?
@@ -5101,8 +5116,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // A 3×2 contact sheet of evenly-spread film frames — the
     // film's contents at a glance, and proof the frames are
     // the right way up without playing the video.
-    private func writeFilmSheet(frames: [CGImage], to url: URL) {
-        guard let first = frames.first, frames.count > 1 else { return }
+    private func writeFilmSheet(frames: [Data], to url: URL) {
+        guard let firstData = frames.first, frames.count > 1,
+              let first = filmImage(from: firstData) else { return }
         let picks = [0, frames.count / 5, 2 * frames.count / 5, 3 * frames.count / 5,
                      4 * frames.count / 5, frames.count - 1]
         let cellW = first.width / 2, cellH = first.height / 2
@@ -5115,7 +5131,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         for (i, pick) in picks.enumerated() {
-            let frame = frames[min(pick, frames.count - 1)]
+            guard let frame = filmImage(from: frames[min(pick, frames.count - 1)]) else { continue }
             let x = CGFloat(i % 3) * CGFloat(cellW)
             let y = CGFloat(1 - i / 3) * CGFloat(cellH)
             ctx.cgContext.draw(frame, in: CGRect(x: x, y: y, width: CGFloat(cellW), height: CGFloat(cellH)))
