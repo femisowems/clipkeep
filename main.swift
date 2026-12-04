@@ -2445,6 +2445,33 @@ func feedPlacementVerified(arrangedIDs: [String], desiredIDs: [String]) -> Bool 
     arrangedIDs == desiredIDs
 }
 
+/// True only for the clean-room CI self-test launch
+/// (see AppController.runFeedProbe). Read once from
+/// the process arguments; normal launches never set it.
+/// Born Dec 2, 2026 as a one-off diagnostic on its own
+/// branch — it found the blank feed's root cause the day
+/// it was built — and made permanent on develop Dec 3,
+/// 2026 as a standing dispatch-only regression check.
+let feedProbeEnabled = ProcessInfo.processInfo.arguments.contains("--feed-probe")
+
+/// Feed-probe stage marker: appends one line to
+/// ~/clipkeep-probe/stage.txt, synchronously, so a CI
+/// run that stalls still leaves a trail showing the
+/// last stage reached. No-ops unless the probe is on.
+func probeStage(_ name: String) {
+    guard feedProbeEnabled else { return }
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("stage.txt")
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile()
+        handle.write(Data("\(name)\n".utf8))
+        try? handle.close()
+    } else {
+        try? "\(name)\n".write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 /// Which pasteboard representation an image copy is captured
 /// from (perf audit F2, Nov 27, 2026): the already-encoded
 /// bytes, exactly as offered — PNG first (lossless, and what
@@ -4625,6 +4652,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        probeStage("didFinishLaunching-entered")
         NSApp.setActivationPolicy(.accessory)
 
         // Purge the retired panel-frame keys (v2.16.0): frame
@@ -4732,8 +4760,134 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // like nothing had happened. Launching the app now
         // shows the panel (and, on a fresh launch, the intro),
         // which is what clicking an app icon promises.
+        probeStage("before-launch-open")
         openPanel()
+
+        // Feed probe: a hidden self-test for clean-room
+        // CI runs — see runFeedProbe. Inert unless the
+        // launch arguments carry the flag.
+        probeStage("after-launch-open")
+        if feedProbeEnabled {
+            runFeedProbe()
+        }
     }
+
+    // MARK: Feed probe (clean-room self-test)
+    //
+    // Launched with --feed-probe (the GitHub Actions
+    // workflow_dispatch run does this on a fresh macOS
+    // runner), the app seeds four known clips through the
+    // same store.insert every capture funnels through,
+    // closes and reopens the panel the way a user does,
+    // then writes a state report and renders of the feed
+    // to ~/clipkeep-probe/ and exits. It exists because
+    // the Dec 2, 2026 blank feed could not be reproduced
+    // or ruled out from source alone: this produces the
+    // arranged-card evidence from a machine that has
+    // never run ClipKeep, with no human in the loop.
+    // Normal launches never take this path.
+    var feedProbeDumped = false
+
+    func runFeedProbe() {
+        probeStage("probe-entered")
+        let now = Date().timeIntervalSince1970
+        func seed(_ id: String, _ kind: String, _ text: String, _ age: TimeInterval) -> ClipItem {
+            ClipItem(id: id, kind: kind, text: text, imageFile: nil,
+                     createdAt: now - age, pinned: false, filePath: nil,
+                     sourceApp: "Probe", sourceBundleID: "io.starterdev.clipkeep.probe",
+                     ocrText: nil, board: nil, contentHash: nil)
+        }
+        store.insert(seed("probe-1", "text", "Probe clip one — plain text from the clean room.", 30))
+        store.insert(seed("probe-2", "text", "https://example.com/probe", 20))
+        store.insert(seed("probe-3", "text", "Second probe clip — a longer piece of text, so the card body has something to wrap across a couple of lines in the feed.", 10))
+        store.insert(seed("probe-4", "color", "#E4572E", 0))
+        // An image clip too — the blank feed on Femi's
+        // Mac was image clips, so the probe covers the
+        // image card path (thumbnail bind included).
+        if let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 48,
+                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                      isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 0, bitsPerPixel: 0) {
+            NSColor.orange.setFill()
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSRect(x: 0, y: 0, width: 48, height: 48).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: store.imagesDir.appendingPathComponent("probe-image.png"))
+            }
+        }
+        store.insert(ClipItem(id: "probe-5", kind: "image", text: nil, imageFile: "probe-image.png",
+                              createdAt: now - 5, pinned: false, filePath: nil,
+                              sourceApp: "Probe", sourceBundleID: "io.starterdev.clipkeep.probe",
+                              ocrText: nil, board: nil, contentHash: "probe-image-hash"))
+        probeStage("seeded")
+        // The launch already opened the panel on an empty
+        // store; close and reopen so the seeded feed goes
+        // through the exact user open path.
+        if panel.isVisible { togglePanel() }
+        openPanel()
+        probeStage("reopened")
+        // Two independent triggers for the dump, in case
+        // one scheduling path is starved in the CI
+        // session; writeFeedProbeReport runs at most once.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.writeFeedProbeReport()
+        }
+        let timer = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
+            self?.writeFeedProbeReport()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func writeFeedProbeReport() {
+        guard !feedProbeDumped else { return }
+        feedProbeDumped = true
+        probeStage("dump")
+        var lines: [String] = []
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        lines.append("ClipKeep feed probe — version \(version)")
+        lines.append("store items: \(store.items.count)")
+        let visible = visibleItems()
+        lines.append("visible items: \(visible.count) (\(visible.map { $0.id }.joined(separator: ", ")))")
+        lines.append("rendered card states: \(renderedCardStates.count)")
+        if listStack != nil {
+            let arranged = listStack.arrangedSubviews
+            lines.append("arranged subviews: \(arranged.count)")
+            for (i, view) in arranged.enumerated() {
+                let f = view.frame
+                lines.append("  [\(i)] id=\(view.identifier?.rawValue ?? "nil") frame=(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.size.width))x\(Int(f.size.height))) alpha=\(String(format: "%.2f", view.alphaValue)) hidden=\(view.isHidden)")
+            }
+            lines.append("placement verified: \(feedPlacementVerified(arrangedIDs: arranged.map { $0.identifier?.rawValue ?? "" }, desiredIDs: visible.map { $0.id }))")
+            lines.append("stack bounds: \(Int(listStack.bounds.width))x\(Int(listStack.bounds.height))")
+        } else {
+            lines.append("listStack is nil")
+        }
+        lines.append("panel visible: \(panel?.isVisible ?? false)")
+        if let pf = panel?.frame {
+            lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
+        }
+        let report = lines.joined(separator: "\n")
+        print(report)
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? report.write(to: dir.appendingPathComponent("report.txt"), atomically: true, encoding: .utf8)
+        func png(of view: NSView?) -> Data? {
+            guard let view, view.bounds.width > 0, view.bounds.height > 0,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            return rep.representation(using: .png, properties: [:])
+        }
+        if listStack != nil, let data = png(of: listStack) {
+            try? data.write(to: dir.appendingPathComponent("feed.png"))
+        }
+        if let data = png(of: panel?.contentView) {
+            try? data.write(to: dir.appendingPathComponent("panel.png"))
+        }
+        probeStage("dump-written")
+        exit(0)
+    }
+
 
     // Clicking the app's icon (Apps grid, Finder, Dock) while
     // it is already running lands here: an accessory app has
@@ -10552,8 +10706,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // on screen (panelShowing still covers the call
             // if the visible flag has not landed yet).
             applyFixedPanelFrame()
+            probeStage("toggle-after-frame")
             panel.makeKeyAndOrderFront(nil)
+            probeStage("toggle-after-front")
             refreshList(panelShowing: true)
+            probeStage("toggle-after-refresh")
             // Stage Manager can clamp the frame as the panel
             // appears in its stage; if it did, re-apply the fixed
             // frame once, asynchronously (never synchronously from
@@ -10595,6 +10752,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // Opening the panel is a sync trigger when the
             // last cycle is stale (the engine decides).
             syncEngine.notePanelOpened()
+            probeStage("toggle-exit")
         }
     }
 
