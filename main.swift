@@ -5013,13 +5013,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let view = panel?.contentView, view.bounds.width > 0,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)
-        // Frames are stored as PNG data, not the rep's
-        // CGImage: the rep's image carries AppKit's flipped
-        // geometry, which came out rotated 180° when drawn
-        // raw into the encoder's pixel buffers (first film,
-        // Dec 4, 2026). A PNG round-trip yields a standard
-        // image whose orientation every consumer handles
-        // the same way.
+        // Frames are stored as PNG data rather than the
+        // rep's CGImage, so the encoder and the contact
+        // sheet both decode the same standard image type
+        // (orientation is settled in the encoder's draw —
+        // see encodeFilm).
         if let data = rep.representation(using: .png, properties: [:]) {
             filmFrames.append(data)
         }
@@ -5090,11 +5088,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                                    bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
                                    space: CGColorSpaceCreateDeviceRGB(),
                                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-                // The buffer's memory is top-row-first; a CG
-                // context is bottom-up, so flip before drawing
-                // or the film comes out upside down.
-                ctx.translateBy(x: 0, y: CGFloat(h))
-                ctx.scaleBy(x: 1, y: -1)
+                // No flip: drawing the frame as-is lands it
+                // upright in the buffer (verified Dec 4, 2026
+                // by extracting frames from the encoded film —
+                // an earlier version flipped here and the film
+                // came out upside down).
                 ctx.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
