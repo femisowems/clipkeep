@@ -16,6 +16,7 @@ import ImageIO
 import CoreImage
 import AuthenticationServices
 import Security
+import AVFoundation
 
 // MARK: - Model
 
@@ -3381,6 +3382,10 @@ func bandPrefersDarkText(r: CGFloat, g: CGFloat, b: CGFloat) -> Bool {
     return darkContrast > whiteContrast
 }
 
+// H.264 needs even frame dimensions (the panel's height
+// is odd — 571 — so the film canvas rounds down to even).
+func filmEvenDimension(_ v: Int) -> Int { v & ~1 }
+
 // Local clip → wire record. The image ref is precomputed by
 // the caller (it needs file bytes and a presign round trip);
 // fileSize likewise (the file's on-disk size, when readable).
@@ -4829,6 +4834,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // never run ClipKeep, with no human in the loop.
     // Normal launches never take this path.
     var feedProbeDumped = false
+    var filmFrames: [CGImage] = []
+    var filmError: String?
+    var filmBytes = 0
 
     func runFeedProbe() {
         probeStage("probe-entered")
@@ -4870,13 +4878,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if panel.isVisible { togglePanel() }
         openPanel()
         probeStage("reopened")
-        // Two independent triggers for the dump, in case
-        // one scheduling path is starved in the CI
-        // session; writeFeedProbeReport runs at most once.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.writeFeedProbeReport()
+        // The film sequence runs first and calls the dump
+        // when it finishes; the timer is the backstop in
+        // case the film path stalls in the CI session.
+        // writeFeedProbeReport runs at most once either way.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.runFilmSequence()
         }
-        let timer = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 30.0, repeats: false) { [weak self] _ in
             self?.writeFeedProbeReport()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -4909,6 +4918,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if let pf = panel?.frame {
             lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
         }
+        if let filmError {
+            lines.append("film: failed — \(filmError)")
+        } else if filmBytes > 0 {
+            lines.append("film: panel.mp4, \(filmFrames.count) frames at 12 fps, \(filmBytes) bytes")
+        } else {
+            lines.append("film: not recorded")
+        }
         let report = lines.joined(separator: "\n")
         print(report)
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
@@ -4928,6 +4944,186 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
         probeStage("dump-written")
         exit(0)
+    }
+
+    // MARK: Feed probe film (Dec 4, 2026)
+    //
+    // The probe's stills come from rendering the panel's own
+    // views (cacheDisplay) — no screen capture, no TCC — so a
+    // recording is the same trick on a timer: play a short
+    // scripted sequence (hold, scroll the feed out and back,
+    // switch the filter pill to Text and back to All), grab a
+    // frame at each beat, and encode the frames to panel.mp4
+    // with AVAssetWriter. Motion is where a class of visual
+    // bugs lives (the v2.15.1 indicator sweep, the v2.15.5
+    // card-height swaps) that stills cannot catch. Any
+    // failure lands in the report; the dump still runs.
+
+    func runFilmSequence() {
+        guard !feedProbeDumped else { return }
+        guard panel?.contentView != nil, scrollView != nil else { writeFeedProbeReport(); return }
+        probeStage("film-start")
+        let maxX: CGFloat = {
+            guard let doc = scrollView?.documentView else { return 0 }
+            return max(0, doc.frame.width - (scrollView?.contentView.bounds.width ?? 0))
+        }()
+        var beats: [(delay: Double, action: () -> Void)] = []
+        for _ in 0..<6 { beats.append((0.09, {})) }
+        if maxX > 0 {
+            for i in 1...16 {
+                let x = maxX * CGFloat(i) / 16
+                beats.append((0.07, { [weak self] in self?.scrollFeed(toX: x) }))
+            }
+            for _ in 0..<4 { beats.append((0.09, {})) }
+            for i in stride(from: 15, through: 0, by: -1) {
+                let x = maxX * CGFloat(i) / 16
+                beats.append((0.07, { [weak self] in self?.scrollFeed(toX: x) }))
+            }
+        }
+        beats.append((0.09, { [weak self] in
+            self?.pillTabs.select(type: "text", animate: true)
+            self?.filterChanged()
+        }))
+        for _ in 0..<10 { beats.append((0.09, {})) }
+        beats.append((0.09, { [weak self] in
+            self?.pillTabs.select(type: "all", animate: true)
+            self?.filterChanged()
+        }))
+        for _ in 0..<12 { beats.append((0.09, {})) }
+
+        func step(_ index: Int) {
+            guard !feedProbeDumped else { return }
+            if index >= beats.count { finishFilm(); return }
+            beats[index].action()
+            captureFilmFrame()
+            DispatchQueue.main.asyncAfter(deadline: .now() + beats[index].delay) {
+                step(index + 1)
+            }
+        }
+        step(0)
+    }
+
+    private func scrollFeed(toX x: CGFloat) {
+        guard let clip = scrollView?.contentView else { return }
+        clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+        scrollView?.reflectScrolledClipView(clip)
+    }
+
+    private func captureFilmFrame() {
+        guard let view = panel?.contentView, view.bounds.width > 0,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        if let image = rep.cgImage { filmFrames.append(image) }
+    }
+
+    private func finishFilm() {
+        probeStage("film-encode")
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        writeFilmSheet(frames: filmFrames, to: dir.appendingPathComponent("film-sheet.png"))
+        if filmFrames.isEmpty {
+            filmError = "no frames captured"
+        } else if let error = encodeFilm(frames: filmFrames, to: dir.appendingPathComponent("panel.mp4")) {
+            filmError = error
+        } else {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("panel.mp4").path)
+            filmBytes = (attrs?[.size] as? Int) ?? 0
+        }
+        probeStage("film-done")
+        writeFeedProbeReport()
+    }
+
+    // Encode frames as an H.264 MP4 at a fixed 12 fps.
+    // Returns nil on success, an error string on failure —
+    // the film is evidence, never a reason to fail the probe.
+    private func encodeFilm(frames: [CGImage], to url: URL, fps: Int32 = 12) -> String? {
+        guard let first = frames.first else { return "no frames" }
+        let w = filmEvenDimension(first.width)
+        let h = filmEvenDimension(first.height)
+        guard w > 0, h > 0 else { return "bad frame size \(first.width)x\(first.height)" }
+        try? FileManager.default.removeItem(at: url)
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        } catch { return "writer init: \(error.localizedDescription)" }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 2_500_000]
+        ])
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h
+        ])
+        guard writer.canAdd(input) else { return "writer refused the input" }
+        writer.add(input)
+        guard writer.startWriting() else { return "start: \(writer.error?.localizedDescription ?? "unknown")" }
+        writer.startSession(atSourceTime: .zero)
+        var index: Int64 = 0
+        for frame in frames {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+            guard let pool = adaptor.pixelBufferPool else { return "no pixel buffer pool" }
+            var raw: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &raw) == kCVReturnSuccess,
+                  let buffer = raw else { return "pixel buffer allocation failed" }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer),
+               let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8,
+                                   bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                // The buffer's memory is top-row-first; a CG
+                // context is bottom-up, so flip before drawing
+                // or the film comes out upside down.
+                ctx.translateBy(x: 0, y: CGFloat(h))
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            if !adaptor.append(buffer, withPresentationTime: CMTime(value: index, timescale: fps)) {
+                return "append: \(writer.error?.localizedDescription ?? "unknown")"
+            }
+            index += 1
+        }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        guard writer.status == .completed else {
+            return "finish: \(writer.error?.localizedDescription ?? "status \(writer.status.rawValue)")"
+        }
+        return nil
+    }
+
+    // A 3×2 contact sheet of evenly-spread film frames — the
+    // film's contents at a glance, and proof the frames are
+    // the right way up without playing the video.
+    private func writeFilmSheet(frames: [CGImage], to url: URL) {
+        guard let first = frames.first, frames.count > 1 else { return }
+        let picks = [0, frames.count / 5, 2 * frames.count / 5, 3 * frames.count / 5,
+                     4 * frames.count / 5, frames.count - 1]
+        let cellW = first.width / 2, cellH = first.height / 2
+        guard cellW > 0, cellH > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: cellW * 3, pixelsHigh: cellH * 2,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        for (i, pick) in picks.enumerated() {
+            let frame = frames[min(pick, frames.count - 1)]
+            let x = CGFloat(i % 3) * CGFloat(cellW)
+            let y = CGFloat(1 - i / 3) * CGFloat(cellH)
+            ctx.cgContext.draw(frame, in: CGRect(x: x, y: y, width: cellW, height: cellH))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: url)
+        }
     }
 
 
