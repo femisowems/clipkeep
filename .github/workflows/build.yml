@@ -1,10 +1,12 @@
 name: Build
 
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
 
 jobs:
   build:
@@ -15,6 +17,38 @@ jobs:
         run: bash ./run-tests.sh
       - name: Build ClipKeep.app
         run: bash ./build.sh
+      - name: Feed probe (clean-room self-test)
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        run: |
+          mkdir -p ~/clipkeep-probe
+          ./ClipKeep.app/Contents/MacOS/ClipKeep --feed-probe > ~/clipkeep-probe/app-output.txt 2>&1 &
+          PROBE_PID=$!
+          for i in $(seq 1 60); do
+            if ! kill -0 $PROBE_PID 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if kill -0 $PROBE_PID 2>/dev/null; then
+            echo "--- probe still running after 60s; sampling ---"
+            sample $PROBE_PID 3 -file ~/clipkeep-probe/sample.txt || true
+            ps -o pid,stat,etime,command -p $PROBE_PID || true
+            kill $PROBE_PID || true
+          fi
+          log show --last 5m --predicate 'process == "ClipKeep"' --style compact > ~/clipkeep-probe/unified-log.txt 2>&1 || true
+          grep -i -m 10 "exception" ~/clipkeep-probe/unified-log.txt || true
+          echo "--- probe dir ---"
+          ls -la ~/clipkeep-probe/ || echo "NO PROBE DIR"
+          echo "--- stage ---"
+          cat ~/clipkeep-probe/stage.txt || echo "NO STAGE FILE"
+          echo "--- probe report ---"
+          cat ~/clipkeep-probe/report.txt || echo "NO REPORT WRITTEN"
+      - name: Upload feed probe results
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v5
+        with:
+          name: feed-probe
+          path: /Users/runner/clipkeep-probe
+          if-no-files-found: warn
       - name: Package app
         run: ditto -c -k --keepParent ClipKeep.app ClipKeep.zip
       - uses: actions/upload-artifact@v5
