@@ -1635,6 +1635,16 @@ struct ClipKeepTests {
         check("band text: a white band takes dark text",
               bandPrefersDarkText(r: 1, g: 1, b: 1))
 
+        // Probe film (Dec 4, 2026): H.264 frame dimensions
+        // must be even — the panel's 571pt height rounds
+        // down, even sizes pass through untouched.
+        check("film: the panel's odd 571 height rounds to 570",
+              filmEvenDimension(571) == 570)
+        check("film: an even width passes through",
+              filmEvenDimension(1024) == 1024)
+        check("film: a small odd size rounds down",
+              filmEvenDimension(3) == 2)
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
