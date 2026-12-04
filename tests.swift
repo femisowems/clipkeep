@@ -1591,6 +1591,50 @@ struct ClipKeepTests {
                   contrastRatio(theme.onAccent, over: theme.accent) >= 3.0)
         }
 
+        // Visual quick wins (Dec 4, 2026) — audit V5: the
+        // "just now" window swallows both a just-captured
+        // clip and one stamped a hair in the future (the
+        // "in 0 seconds" render), and nothing outside it.
+        check("time: a clip captured this instant is just now",
+              relativeTimeIsJustNow(ts: 1_000, now: 1_000))
+        check("time: 4.9 seconds old is still just now",
+              relativeTimeIsJustNow(ts: 1_000, now: 1_004.9))
+        check("time: a future-stamped clip is just now, never 'in 0 seconds'",
+              relativeTimeIsJustNow(ts: 1_030, now: 1_000))
+        check("time: an hour-old clip is not just now",
+              !relativeTimeIsJustNow(ts: 1_000, now: 4_600))
+
+        // Audit V3: band text picks whichever of dark/white
+        // actually wins on contrast for that band colour.
+        check("band luminance: black is 0",
+              abs(wcagLuminance(r: 0, g: 0, b: 0)) < 0.0001)
+        check("band luminance: white is 1",
+              abs(wcagLuminance(r: 1, g: 1, b: 1) - 1) < 0.0001)
+        check("band text: system orange takes dark text (white was 2.2:1)",
+              bandPrefersDarkText(r: 1.0, g: 0.584, b: 0.0))
+        check("band text: system green takes dark text",
+              bandPrefersDarkText(r: 0.204, g: 0.780, b: 0.349))
+        check("band text: light blue takes dark text",
+              bandPrefersDarkText(r: 0.196, g: 0.678, b: 0.902))
+        check("band text: system red takes dark text",
+              bandPrefersDarkText(r: 1.0, g: 0.231, b: 0.188))
+        check("band text: system pink takes dark text",
+              bandPrefersDarkText(r: 1.0, g: 0.176, b: 0.333))
+        check("band text: the link teal takes dark text",
+              bandPrefersDarkText(r: 0.0, g: 0.6, b: 0.65))
+        check("band text: the brand orange #E4572E takes dark text",
+              bandPrefersDarkText(r: 0.894, g: 0.341, b: 0.180))
+        check("band text: system blue keeps white text",
+              !bandPrefersDarkText(r: 0.0, g: 0.478, b: 1.0))
+        check("band text: indigo keeps white text",
+              !bandPrefersDarkText(r: 0.345, g: 0.337, b: 0.839))
+        check("band text: the image purple keeps white text",
+              !bandPrefersDarkText(r: 0.686, g: 0.322, b: 0.871))
+        check("band text: a black band takes white text",
+              !bandPrefersDarkText(r: 0, g: 0, b: 0))
+        check("band text: a white band takes dark text",
+              bandPrefersDarkText(r: 1, g: 1, b: 1))
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
