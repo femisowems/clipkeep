@@ -30,14 +30,34 @@ plus the ROADMAP.
    gained `action: "download"` (the API previously had no
    image-download path); retest 17/17 (retest-2026-11-27.py in the
    backend directory).
-2. [ ] **Privacy policy** — written and hosted at a public URL;
+2. [x] **Privacy policy** — written and hosted at a public URL;
    covers accounts and server-side clip storage. Unblocks #3 and
-   the marketing landing page.
+   the marketing landing page. DONE Dec 3, 2026: the draft's four
+   audit discrepancies (P1–P4) corrected, hosted on GitHub Pages
+   at https://femisowems.github.io/clipkeep/privacy.html (source:
+   docs/privacy.html on main; Pages serves /docs). Femi plans an
+   independent app website later — the consent-screen URL gets
+   swapped when it exists.
 3. [ ] **Publish the Google consent screen** — needs the homepage +
    privacy-policy URLs from #2. Until then only
    femi.starterdev@gmail.com can sign in (Testing mode).
+   IN PROGRESS Dec 3, 2026: URLs ready (homepage starterdev.com,
+   policy URL from #2), but Google Cloud now requires 2-Step
+   Verification on femi.starterdev@gmail.com before that account
+   can open the console — Femi's step; the publish follows
+   immediately after.
 4. [ ] **SES production access** — Cognito's default sender caps at
    50 emails/day; email-code sign-in needs the production limit.
+   IN PROGRESS Dec 3, 2026: production request SUBMITTED via the
+   SES API (transactional, sign-in codes, <1,000/day). Two
+   findings reframed the item: the pool still sends via
+   COGNITO_DEFAULT (SES was never wired), and SES had no verified
+   identity — so a starterdev.com domain identity was created
+   with DKIM CNAMEs added to Cloudflare (verification pending).
+   The pool's EmailConfiguration gets switched to SES only AFTER
+   the grant lands: in the sandbox, SES delivers only to verified
+   addresses, so switching early would break sign-in for new
+   users.
 5. [x] **AWS Budget + cost-anomaly alerts** — DONE Nov 27, 2026:
    budget "ClipKeep monthly cost guardrail" ($20/mo, email alerts
    to femi.sowems@gmail.com at 50/80/100% actual + 100% forecast)
@@ -48,6 +68,12 @@ plus the ROADMAP.
    stack, so an accidental teardown can't take user data with it.
    DONE Nov 27, 2026 — table + bucket both Retain in the deployed
    template; shipped in the same deploy as the presign download leg.
+   COMPLETED Dec 3, 2026: the Cognito pool — the one resource
+   still on DESTROY — flipped to RETAIN (change set
+   pool-retain-1203, pool Modify / Replacement=False, stack
+   UPDATE_COMPLETE; pool, table and bucket now all Retain in the
+   deployed template; 2 accounts and ALLOW_USER_AUTH verified
+   unchanged after).
 7. [x] **clipkeep-backend into a private GitHub repo** — DONE
    Nov 27, 2026: github.com/femisowems/clipkeep-backend (private),
    22 source files pushed (commit 520e9d9). `.env` stays local
@@ -101,9 +127,14 @@ plus the ROADMAP.
     The fix is the paid Apple Developer enrolment + Developer ID +
     notarization. Everything else on this list can proceed without
     it; the marketing push lands better with it.
-12. [ ] **Mac confirmation backlog** — checklist steps 26–27 and 32
-    (v2.19.4 code-detection) still open; close them in one pass,
-    ideally alongside a fresh-user check.
+12. [ ] **Mac confirmation backlog** — steps 26–27, 31, 32 still
+    open in the ROADMAP (largely folded into the sessions below);
+    the live items are the GVR captures: session 2 (step 33,
+    v2.19.5 sync), session 3 (step 34, v2.20.0 secrets), session
+    6 part 2 (step 35, v2.20.1 feel check) and step 38 (v2.20.5
+    colours + secret rescan). Step 37 closed Dec 3, 2026
+    (v2.20.4 confirmed on Femi's Mac). Close the rest in one
+    pass, ideally alongside a fresh-user check.
 
 ### Marketing (after the above, per Femi's sequencing)
 13. [ ] Landing page (features, download → GitHub release, privacy
