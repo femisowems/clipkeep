@@ -38,14 +38,14 @@ plus the ROADMAP.
    docs/privacy.html on main; Pages serves /docs). Femi plans an
    independent app website later — the consent-screen URL gets
    swapped when it exists.
-3. [ ] **Publish the Google consent screen** — needs the homepage +
-   privacy-policy URLs from #2. Until then only
-   femi.starterdev@gmail.com can sign in (Testing mode).
-   IN PROGRESS Dec 3, 2026: URLs ready (homepage starterdev.com,
-   policy URL from #2), but Google Cloud now requires 2-Step
-   Verification on femi.starterdev@gmail.com before that account
-   can open the console — Femi's step; the publish follows
-   immediately after.
+3. [x] **Publish the Google consent screen** — DONE Dec 3, 2026:
+   Femi enabled 2-Step Verification on femi.starterdev@gmail.com
+   (authenticator app added) to clear Google Cloud's 2SV gate;
+   Branding saved with homepage https://starterdev.com and the
+   privacy-policy URL from #2 (femisowems.github.io was added to
+   Authorized domains because Google requires the policy domain
+   there); Publish app confirmed — status "In production",
+   user type External.
 4. [ ] **SES production access** — Cognito's default sender caps at
    50 emails/day; email-code sign-in needs the production limit.
    IN PROGRESS Dec 3, 2026: production request SUBMITTED via the
