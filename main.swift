@@ -3384,7 +3384,8 @@ func bandPrefersDarkText(r: CGFloat, g: CGFloat, b: CGFloat) -> Bool {
 // Local clip → wire record. The image ref is precomputed by
 // the caller (it needs file bytes and a presign round trip);
 // fileSize likewise (the file's on-disk size, when readable).
-// deleted marks the record as a tombstone push.func syncRecord(from item: ClipItem, image: SyncImageRef?, fileSize: Int?,
+// deleted marks the record as a tombstone push.
+func syncRecord(from item: ClipItem, image: SyncImageRef?, fileSize: Int?,
                 deviceID: String, deleted: Bool) -> SyncClipRecord {
     var file: SyncFileRef?
     if item.kind == "file" {
