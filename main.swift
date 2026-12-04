@@ -1100,7 +1100,15 @@ final class PillTabsView: NSView {
     }
 
     func setCounts(_ counts: [String: Int]) {
-        for pill in pills { pill.setCount(counts[pill.typeValue] ?? 0) }
+        for pill in pills {
+            let n = counts[pill.typeValue] ?? 0
+            pill.setCount(n)
+            // Zero-count types leave the row (visual audit
+            // V6, Dec 4, 2026) — except All, and except the
+            // selected pill, which stays so the active
+            // filter never vanishes out from under the user.
+            pill.isHidden = n == 0 && pill.typeValue != "all" && pill.typeValue != selectedType
+        }
     }
 
     func applyTheme(_ theme: PanelTheme) {
@@ -3337,6 +3345,40 @@ func clipIsLink(kind: String, text: String?) -> Bool {
           let url = URL(string: t), let scheme = url.scheme?.lowercased(),
           scheme == "http" || scheme == "https", url.host != nil else { return false }
     return true
+}
+
+// "just now" window for card timestamps (visual audit V5,
+// Dec 4, 2026): RelativeDateTimeFormatter phrases a clip
+// captured a fraction of a second ago — or a hair in the
+// future, when the capture clock runs ahead of the render
+// clock — as "in 0 seconds". Anything inside this window
+// renders "just now" instead.
+func relativeTimeIsJustNow(ts: Double, now: Double) -> Bool {
+    now - ts < 5
+}
+
+// WCAG relative luminance of an sRGB colour (visual audit
+// V3, Dec 4, 2026).
+func wcagLuminance(r: CGFloat, g: CGFloat, b: CGFloat) -> CGFloat {
+    func lin(_ c: CGFloat) -> CGFloat {
+        c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+// Whether dark text beats white text on a card band of this
+// colour, decided by actual WCAG contrast ratios against
+// both candidates. The old single-luminance threshold
+// (0.72, Rec. 601) kept white text on every band — white on
+// the system-orange band is ≈2.2:1, well under the 4.5:1
+// small-text bar. Picking the better of the two per colour
+// also handles Colour clips, whose band can be any hex.
+func bandPrefersDarkText(r: CGFloat, g: CGFloat, b: CGFloat) -> Bool {
+    let band = wcagLuminance(r: r, g: g, b: b)
+    let dark = wcagLuminance(r: 0.16, g: 0.16, b: 0.16)
+    let whiteContrast = 1.05 / (band + 0.05)
+    let darkContrast = (band + 0.05) / (dark + 0.05)
+    return darkContrast > whiteContrast
 }
 
 // Local clip → wire record. The image ref is precomputed by
@@ -8734,7 +8776,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }()
 
     func relativeTimeString(_ ts: Double) -> String {
-        AppController.relativeFormatter.localizedString(for: Date(timeIntervalSince1970: ts), relativeTo: Date())
+        if relativeTimeIsJustNow(ts: ts, now: Date().timeIntervalSince1970) { return "just now" }
+        return AppController.relativeFormatter.localizedString(for: Date(timeIntervalSince1970: ts), relativeTo: Date())
     }
 
     func isLinkItem(_ item: ClipItem) -> Bool {
@@ -8773,8 +8816,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func onBandTextColor(for band: NSColor) -> NSColor {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         (band.usingColorSpace(.sRGB) ?? band).getRed(&r, green: &g, blue: &b, alpha: &a)
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return luminance > 0.72 ? NSColor(white: 0.16, alpha: 1) : .white
+        return bandPrefersDarkText(r: r, g: g, b: b) ? NSColor(white: 0.16, alpha: 1) : .white
     }
 
     func typeLabel(for item: ClipItem) -> String {
