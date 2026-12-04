@@ -5118,7 +5118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             let frame = frames[min(pick, frames.count - 1)]
             let x = CGFloat(i % 3) * CGFloat(cellW)
             let y = CGFloat(1 - i / 3) * CGFloat(cellH)
-            ctx.cgContext.draw(frame, in: CGRect(x: x, y: y, width: cellW, height: cellH))
+            ctx.cgContext.draw(frame, in: CGRect(x: x, y: y, width: CGFloat(cellW), height: CGFloat(cellH)))
         }
         NSGraphicsContext.restoreGraphicsState()
         if let png = rep.representation(using: .png, properties: [:]) {
