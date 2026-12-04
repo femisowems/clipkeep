@@ -149,6 +149,14 @@ couldn't see.
 ---
 
 ## Status (updated Dec 4, 2026, after v2.20.6 shipped)
+- **Probe film added Dec 4, 2026** (PR #30, merged to
+  develop): every probe run now also records `panel.mp4`
+  (66 scripted frames at 12 fps — hold, feed scroll out and
+  back, Text pill, All pill) plus a `film-sheet.png` contact
+  sheet, so motion bugs (indicator sweep, height swaps) are
+  auditable from CI. Orientation verified by extracting
+  frames locally (the encoder draws frames unflipped; a flip
+  in the draw comes out upside down).
 - **V5 FIXED in v2.20.6** — "just now" clamp (pure
   `relativeTimeIsJustNow`, pinned by tests). Confirmation =
   ROADMAP step 39.
