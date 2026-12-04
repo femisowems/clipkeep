@@ -145,3 +145,20 @@ Two cheap additions would widen it: a second probe pass with an
 EMPTY store (empty-state render) and a third with the Midnight
 theme forced, so the next visual audit covers states this one
 couldn't see.
+
+---
+
+## Status (updated Dec 4, 2026, after v2.20.6 shipped)
+- **V5 FIXED in v2.20.6** — "just now" clamp (pure
+  `relativeTimeIsJustNow`, pinned by tests). Confirmation =
+  ROADMAP step 39.
+- **V6 FIXED in v2.20.6** — zero-count pills hide (All and the
+  selected pill exempt).
+- **V3 — contrast half FIXED in v2.20.6** — band text now picks
+  dark vs white by computed WCAG contrast per band colour
+  (`bandPrefersDarkText`), not a fixed threshold. The semantics
+  half (band encodes type OR source, not both) remains open.
+- Still open: V1 (uniform card height), V2 (Warm accent → brand
+  orange + README hero), V4 (footer truncation), V7 (image
+  letterbox), V8 (token cleanup) — proposed order in the main
+  report above; v2.21.0 card pass suggested for V1+V4+V7.
