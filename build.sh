@@ -25,9 +25,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>io.starterdev.clipkeep</string>
     <key>CFBundleVersion</key>
-    <string>2.20.6</string>
+    <string>2.21.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.20.6</string>
+    <string>2.21.0</string>
     <key>CFBundleExecutable</key>
     <string>ClipKeep</string>
     <key>CFBundlePackageType</key>

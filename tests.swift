@@ -1645,6 +1645,48 @@ struct ClipKeepTests {
         check("film: a small odd size rounds down",
               filmEvenDimension(3) == 2)
 
+        // Card pass (v2.21.0, visual audit V1): the uniform
+        // feed height is the tallest card's natural height,
+        // capped at the feed's own height.
+        check("uniform height: the tallest card sets the feed height",
+              uniformCardHeightTarget(naturalHeights: [131, 286, 152], cap: 286) == 286)
+        check("uniform height: a short feed stays short",
+              uniformCardHeightTarget(naturalHeights: [131, 152], cap: 286) == 152)
+        check("uniform height: the feed cap binds a ballooned card",
+              uniformCardHeightTarget(naturalHeights: [400, 100], cap: 286) == 286)
+        check("uniform height: no cards, no target",
+              uniformCardHeightTarget(naturalHeights: [], cap: 286) == nil)
+        check("uniform height: no layout yet, no target",
+              uniformCardHeightTarget(naturalHeights: [100], cap: 0) == nil)
+
+        // Card pass (v2.21.0, visual audit V7): the
+        // aspect-fill draw rect covers the tile on both
+        // axes, centred, overflow cropped evenly.
+        let fillSquare = aspectFillDrawRect(sourceWidth: 48, sourceHeight: 48,
+                                            targetWidth: 268, targetHeight: 150)
+        check("fill: a square source covers the tile, cropped top and bottom",
+              abs(fillSquare.width - 268) < 0.01 && abs(fillSquare.height - 268) < 0.01
+                && abs(fillSquare.origin.x) < 0.01 && abs(fillSquare.origin.y + 59) < 0.01)
+        let fillWide = aspectFillDrawRect(sourceWidth: 1200, sourceHeight: 630,
+                                          targetWidth: 268, targetHeight: 150)
+        check("fill: a wide source covers the tile, cropped at the sides",
+              abs(fillWide.width - 285.71) < 0.01 && abs(fillWide.height - 150) < 0.01
+                && abs(fillWide.origin.x + 8.86) < 0.01 && abs(fillWide.origin.y) < 0.01)
+        let fillTall = aspectFillDrawRect(sourceWidth: 300, sourceHeight: 1200,
+                                          targetWidth: 268, targetHeight: 150)
+        check("fill: a tall source covers the tile, cropped top and bottom",
+              abs(fillTall.width - 268) < 0.01 && abs(fillTall.height - 1072) < 0.01
+                && abs(fillTall.origin.x) < 0.01 && abs(fillTall.origin.y + 461) < 0.01)
+        let fillExact = aspectFillDrawRect(sourceWidth: 536, sourceHeight: 300,
+                                           targetWidth: 268, targetHeight: 150)
+        check("fill: an exact-aspect source lands on the tile exactly",
+              abs(fillExact.width - 268) < 0.01 && abs(fillExact.height - 150) < 0.01
+                && abs(fillExact.origin.x) < 0.01 && abs(fillExact.origin.y) < 0.01)
+        check("fill: a degenerate source falls back to the tile rect",
+              aspectFillDrawRect(sourceWidth: 0, sourceHeight: 100,
+                                 targetWidth: 268, targetHeight: 150)
+                == NSRect(x: 0, y: 0, width: 268, height: 150))
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
