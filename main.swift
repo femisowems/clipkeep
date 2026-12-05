@@ -16,6 +16,7 @@ import ImageIO
 import CoreImage
 import AuthenticationServices
 import Security
+import AVFoundation
 
 // MARK: - Model
 
@@ -2442,6 +2443,21 @@ func feedCardDiff(old: [FeedCardState], new: [FeedCardState]) -> FeedCardDiff {
     return diff
 }
 
+/// The one height every card in the feed takes (v2.21.0,
+/// visual audit V1): the tallest card's natural height,
+/// capped at the feed's own height so the document can
+/// never outgrow the viewport (the same cap
+/// applyCardHeightCap enforces per card). Until now each
+/// card kept its own natural height, so one feed mixed
+/// 131pt and 286pt cards and the short clips sat over a
+/// void. Nil when there is nothing to uniform — no
+/// cards, or a non-positive cap because the panel has
+/// not laid out yet.
+func uniformCardHeightTarget(naturalHeights: [CGFloat], cap: CGFloat) -> CGFloat? {
+    guard let tallest = naturalHeights.max(), cap > 0 else { return nil }
+    return min(tallest, cap)
+}
+
 /// The placement postcondition (v2.20.3): the feed's
 /// arranged cards are exactly the desired clips, in
 /// order — compared by the clip ids the cards carry as
@@ -2661,18 +2677,46 @@ struct ThumbnailLoadBookkeeping {
     }
 }
 
-/// The "552 × 311" line under an image card's picture: the
-/// thumbnail's own pixel size, in the exact styling rowView
-/// has always built it with. Factored out (perf audit F5)
-/// because the line is now built in two places —
-/// synchronously when the thumbnail was already cached,
-/// and at decode-landing time when it was not.
-func thumbnailDimsLabel(for img: NSImage) -> NSTextField? {
-    guard let rep = img.representations.first else { return nil }
-    let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
-    dims.font = NSFont.systemFont(ofSize: 11)
-    dims.textColor = .secondaryLabelColor
-    return dims
+/// The draw rect for painting a source image into a
+/// target tile aspect-FILL (v2.21.0, visual audit V7):
+/// the source scaled until it covers the tile on both
+/// axes, centred, so the overflow is cropped evenly by
+/// the tile's own bounds. Pure geometry — the rect can
+/// extend past the tile (negative origin); the caller
+/// draws it into a tile-sized image and the excess
+/// simply never lands. Degenerate inputs (a zero-sized
+/// source or tile) fall back to the plain tile rect.
+func aspectFillDrawRect(sourceWidth: CGFloat, sourceHeight: CGFloat,
+                        targetWidth: CGFloat, targetHeight: CGFloat) -> NSRect {
+    guard sourceWidth > 0, sourceHeight > 0, targetWidth > 0, targetHeight > 0 else {
+        return NSRect(x: 0, y: 0, width: max(0, targetWidth), height: max(0, targetHeight))
+    }
+    let scale = max(targetWidth / sourceWidth, targetHeight / sourceHeight)
+    let w = sourceWidth * scale
+    let h = sourceHeight * scale
+    return NSRect(x: (targetWidth - w) / 2, y: (targetHeight - h) / 2, width: w, height: h)
+}
+
+/// A copy of img re-rendered at exactly the tile's size,
+/// aspect-filled (v2.21.0, visual audit V7). An image
+/// card's tile used NSImageView's proportional scaling,
+/// which letterboxes anything whose aspect differs from
+/// the tile's — a square clip floated in a grey box with
+/// dead space either side. The derived copy matches the
+/// tile's aspect, so the view's own proportional scaling
+/// becomes a no-op and the picture fills the tile edge
+/// to edge, centre-cropped, never distorted. The cached
+/// thumbnail itself is untouched (it is shared with the
+/// link cards, which keep their proportional tiles).
+func aspectFillImage(_ img: NSImage, targetWidth: CGFloat, targetHeight: CGFloat) -> NSImage {
+    let src = img.size
+    let rect = aspectFillDrawRect(sourceWidth: src.width, sourceHeight: src.height,
+                                  targetWidth: targetWidth, targetHeight: targetHeight)
+    let out = NSImage(size: NSSize(width: targetWidth, height: targetHeight))
+    out.lockFocus()
+    img.draw(in: rect, from: NSRect(origin: .zero, size: src), operation: .copy, fraction: 1)
+    out.unlockFocus()
+    return out
 }
 
 // Tokens in ONE generic-password item, marked
@@ -3380,6 +3424,10 @@ func bandPrefersDarkText(r: CGFloat, g: CGFloat, b: CGFloat) -> Bool {
     let darkContrast = (band + 0.05) / (dark + 0.05)
     return darkContrast > whiteContrast
 }
+
+// H.264 needs even frame dimensions (the panel's height
+// is odd — 571 — so the film canvas rounds down to even).
+func filmEvenDimension(_ v: Int) -> Int { v & ~1 }
 
 // Local clip → wire record. The image ref is precomputed by
 // the caller (it needs file bytes and a presign round trip);
@@ -4672,6 +4720,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // it and reuse the views whose key is unchanged
     // instead of rebuilding every card every time.
     var renderedCardStates: [FeedCardState] = []
+    /// The current uniform-height pins (v2.21.0, visual
+    /// audit V1): one per arranged card, replaced on every
+    /// placeCards pass — see applyUniformCardHeights.
+    var uniformCardHeightConstraints: [NSLayoutConstraint] = []
     // Set by applyTheme before its refreshList: a theme
     // change repaints every card, so the next placement
     // ignores the diff and builds the whole feed fresh.
@@ -4829,6 +4881,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // never run ClipKeep, with no human in the loop.
     // Normal launches never take this path.
     var feedProbeDumped = false
+    var filmFrames: [Data] = []
+    var filmError: String?
+    var filmBytes = 0
 
     func runFeedProbe() {
         probeStage("probe-entered")
@@ -4870,13 +4925,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if panel.isVisible { togglePanel() }
         openPanel()
         probeStage("reopened")
-        // Two independent triggers for the dump, in case
-        // one scheduling path is starved in the CI
-        // session; writeFeedProbeReport runs at most once.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.writeFeedProbeReport()
+        // The film sequence runs first and calls the dump
+        // when it finishes; the timer is the backstop in
+        // case the film path stalls in the CI session.
+        // writeFeedProbeReport runs at most once either way.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.runFilmSequence()
         }
-        let timer = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 30.0, repeats: false) { [weak self] _ in
             self?.writeFeedProbeReport()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -4909,6 +4965,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if let pf = panel?.frame {
             lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
         }
+        if let filmError {
+            lines.append("film: failed — \(filmError)")
+        } else if filmBytes > 0 {
+            lines.append("film: panel.mp4, \(filmFrames.count) frames at 12 fps, \(filmBytes) bytes")
+        } else {
+            lines.append("film: not recorded")
+        }
         let report = lines.joined(separator: "\n")
         print(report)
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
@@ -4928,6 +4991,200 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
         probeStage("dump-written")
         exit(0)
+    }
+
+    // MARK: Feed probe film (Dec 4, 2026)
+    //
+    // The probe's stills come from rendering the panel's own
+    // views (cacheDisplay) — no screen capture, no TCC — so a
+    // recording is the same trick on a timer: play a short
+    // scripted sequence (hold, scroll the feed out and back,
+    // switch the filter pill to Text and back to All), grab a
+    // frame at each beat, and encode the frames to panel.mp4
+    // with AVAssetWriter. Motion is where a class of visual
+    // bugs lives (the v2.15.1 indicator sweep, the v2.15.5
+    // card-height swaps) that stills cannot catch. Any
+    // failure lands in the report; the dump still runs.
+
+    func runFilmSequence() {
+        guard !feedProbeDumped else { return }
+        guard panel?.contentView != nil, scrollView != nil else { writeFeedProbeReport(); return }
+        probeStage("film-start")
+        let maxX: CGFloat = {
+            guard let doc = scrollView?.documentView else { return 0 }
+            return max(0, doc.frame.width - (scrollView?.contentView.bounds.width ?? 0))
+        }()
+        var beats: [(delay: Double, action: () -> Void)] = []
+        for _ in 0..<6 { beats.append((0.09, {})) }
+        if maxX > 0 {
+            for i in 1...16 {
+                let x = maxX * CGFloat(i) / 16
+                beats.append((0.07, { [weak self] in self?.scrollFeed(toX: x) }))
+            }
+            for _ in 0..<4 { beats.append((0.09, {})) }
+            for i in stride(from: 15, through: 0, by: -1) {
+                let x = maxX * CGFloat(i) / 16
+                beats.append((0.07, { [weak self] in self?.scrollFeed(toX: x) }))
+            }
+        }
+        beats.append((0.09, { [weak self] in
+            self?.pillTabs.select(type: "text", animate: true)
+            self?.filterChanged()
+        }))
+        for _ in 0..<10 { beats.append((0.09, {})) }
+        beats.append((0.09, { [weak self] in
+            self?.pillTabs.select(type: "all", animate: true)
+            self?.filterChanged()
+        }))
+        for _ in 0..<12 { beats.append((0.09, {})) }
+
+        func step(_ index: Int) {
+            guard !feedProbeDumped else { return }
+            if index >= beats.count { finishFilm(); return }
+            beats[index].action()
+            captureFilmFrame()
+            DispatchQueue.main.asyncAfter(deadline: .now() + beats[index].delay) {
+                step(index + 1)
+            }
+        }
+        step(0)
+    }
+
+    private func scrollFeed(toX x: CGFloat) {
+        guard let clip = scrollView?.contentView else { return }
+        clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+        scrollView?.reflectScrolledClipView(clip)
+    }
+
+    private func captureFilmFrame() {
+        guard let view = panel?.contentView, view.bounds.width > 0,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        // Frames are stored as PNG data rather than the
+        // rep's CGImage, so the encoder and the contact
+        // sheet both decode the same standard image type
+        // (orientation is settled in the encoder's draw —
+        // see encodeFilm).
+        if let data = rep.representation(using: .png, properties: [:]) {
+            filmFrames.append(data)
+        }
+    }
+
+    private func filmImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    private func finishFilm() {
+        probeStage("film-encode")
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        writeFilmSheet(frames: filmFrames, to: dir.appendingPathComponent("film-sheet.png"))
+        if filmFrames.isEmpty {
+            filmError = "no frames captured"
+        } else if let error = encodeFilm(frames: filmFrames, to: dir.appendingPathComponent("panel.mp4")) {
+            filmError = error
+        } else {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("panel.mp4").path)
+            filmBytes = (attrs?[.size] as? Int) ?? 0
+        }
+        probeStage("film-done")
+        writeFeedProbeReport()
+    }
+
+    // Encode frames as an H.264 MP4 at a fixed 12 fps.
+    // Returns nil on success, an error string on failure —
+    // the film is evidence, never a reason to fail the probe.
+    private func encodeFilm(frames: [Data], to url: URL, fps: Int32 = 12) -> String? {
+        guard let firstData = frames.first, let first = filmImage(from: firstData) else { return "no frames" }
+        let w = filmEvenDimension(first.width)
+        let h = filmEvenDimension(first.height)
+        guard w > 0, h > 0 else { return "bad frame size \(first.width)x\(first.height)" }
+        try? FileManager.default.removeItem(at: url)
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        } catch { return "writer init: \(error.localizedDescription)" }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 2_500_000]
+        ])
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h
+        ])
+        guard writer.canAdd(input) else { return "writer refused the input" }
+        writer.add(input)
+        guard writer.startWriting() else { return "start: \(writer.error?.localizedDescription ?? "unknown")" }
+        writer.startSession(atSourceTime: .zero)
+        var index: Int64 = 0
+        for frameData in frames {
+            guard let frame = filmImage(from: frameData) else { return "a frame failed to decode" }
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+            guard let pool = adaptor.pixelBufferPool else { return "no pixel buffer pool" }
+            var raw: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &raw) == kCVReturnSuccess,
+                  let buffer = raw else { return "pixel buffer allocation failed" }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer),
+               let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8,
+                                   bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                // No flip: drawing the frame as-is lands it
+                // upright in the buffer (verified Dec 4, 2026
+                // by extracting frames from the encoded film —
+                // an earlier version flipped here and the film
+                // came out upside down).
+                ctx.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            if !adaptor.append(buffer, withPresentationTime: CMTime(value: index, timescale: fps)) {
+                return "append: \(writer.error?.localizedDescription ?? "unknown")"
+            }
+            index += 1
+        }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        guard writer.status == .completed else {
+            return "finish: \(writer.error?.localizedDescription ?? "status \(writer.status.rawValue)")"
+        }
+        return nil
+    }
+
+    // A 3×2 contact sheet of evenly-spread film frames — the
+    // film's contents at a glance, and proof the frames are
+    // the right way up without playing the video.
+    private func writeFilmSheet(frames: [Data], to url: URL) {
+        guard let firstData = frames.first, frames.count > 1,
+              let first = filmImage(from: firstData) else { return }
+        let picks = [0, frames.count / 5, 2 * frames.count / 5, 3 * frames.count / 5,
+                     4 * frames.count / 5, frames.count - 1]
+        let cellW = first.width / 2, cellH = first.height / 2
+        guard cellW > 0, cellH > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: cellW * 3, pixelsHigh: cellH * 2,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        for (i, pick) in picks.enumerated() {
+            guard let frame = filmImage(from: frames[min(pick, frames.count - 1)]) else { continue }
+            let x = CGFloat(i % 3) * CGFloat(cellW)
+            let y = CGFloat(1 - i / 3) * CGFloat(cellH)
+            ctx.cgContext.draw(frame, in: CGRect(x: x, y: y, width: CGFloat(cellW), height: CGFloat(cellH)))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: url)
+        }
     }
 
 
@@ -8687,6 +8944,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         for row in builtRows where listStack.arrangedSubviews.contains(row) {
             applyCardHeightCap(row)
         }
+        // Uniform heights last (v2.21.0): every arranged
+        // card — kept, built, or self-healed — takes the
+        // one feed height.
+        applyUniformCardHeights()
         renderedCardStates = newStates
     }
 
@@ -8746,6 +9007,44 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applyCardHeightCap(_ row: NSView) {
         row.heightAnchor.constraint(lessThanOrEqualTo: scrollView.contentView.heightAnchor,
                                     constant: -2 * Self.spaceFeedInset).isActive = true
+    }
+
+    // Uniform card heights (v2.21.0, visual audit V1):
+    // every card in the feed takes the tallest card's
+    // natural height, so the row reads as one clean line
+    // of cards — footers aligned along the bottom —
+    // instead of each card ending wherever its content
+    // did, the short ones over a void. The card layout
+    // already pins the footer to the card's bottom and
+    // the body to its top, so a stretched card just
+    // breathes in the middle, exactly like the tall
+    // cards always have.
+    //
+    // Called at the end of placeCards, with every card
+    // arranged: the pins are per-card constants (no
+    // cross-view anchors, so the detached-card exception
+    // that caused the blank feed cannot recur), but the
+    // natural heights are only honest once the kept
+    // cards sit in the stack beside the new ones. The
+    // previous pass's pins come off BEFORE measuring, so
+    // a kept card's fitting height is its natural one,
+    // never last refresh's uniform target — the target
+    // can shrink as well as grow. The ≤ cap from
+    // applyCardHeightCap stays as the outer guard; the
+    // target is already capped by the same feed height.
+    func applyUniformCardHeights() {
+        for pin in uniformCardHeightConstraints { pin.isActive = false }
+        uniformCardHeightConstraints.removeAll()
+        let cards = listStack.arrangedSubviews
+        guard cards.count > 1 else { return }
+        let cap = scrollView.contentView.bounds.height - 2 * Self.spaceFeedInset
+        guard let target = uniformCardHeightTarget(naturalHeights: cards.map { $0.fittingSize.height },
+                                                   cap: cap) else { return }
+        for card in cards {
+            let pin = card.heightAnchor.constraint(equalToConstant: target)
+            pin.isActive = true
+            uniformCardHeightConstraints.append(pin)
+        }
     }
 
     func sectionLabel(_ text: String) -> NSTextField {
@@ -9262,26 +9561,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // OCR text no longer prints on the card — the wrapping
             // label grew to the full text and swamped it. The card
             // shows a "Contains text" chip + one-line teaser; the
-            // full text lives in Preview. No text → dimensions.
-            // (Computed up here because the thumbnail binding
-            // below needs to know whether a dimensions line is
-            // due when its decode lands.)
+            // full text lives in Preview. No text → just the
+            // picture; the dimensions live in the footer either
+            // way (v2.21.0 — they used to ALSO sit under the
+            // picture, printed twice).
             let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var loadedThumb: NSImage?
             if let name = item.imageFile {
                 // Perf audit F5: a cache miss no longer decodes
                 // on this thread — the tile below stays empty
                 // for a beat and bindThumbnail sets the image
-                // when the background decode lands. The
-                // dimensions line is image-dependent, so it is
-                // added whenever the picture is: now, on a
-                // cache hit (the flow below), or at landing
-                // time on a miss (this onLoad).
-                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv, weak body] img in
-                    guard ocrText.isEmpty, let iv, let body,
-                          let idx = body.arrangedSubviews.firstIndex(of: iv),
-                          let label = thumbnailDimsLabel(for: img) else { return }
-                    body.insertArrangedSubview(label, at: idx + 1)
+                // when the background decode lands.
+                // v2.21.0 (visual audit V7): whichever way the
+                // picture arrives, it is re-rendered aspect-FILL
+                // at the tile's exact size (268 × 150 — the body
+                // width and the tile height below), so the tile
+                // shows the picture edge to edge instead of
+                // letterboxed in grey.
+                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv] img in
+                    guard let iv else { return }
+                    iv.image = aspectFillImage(img, targetWidth: 268, targetHeight: 150)
+                }
+                if let thumb = loadedThumb {
+                    iv.image = aspectFillImage(thumb, targetWidth: 268, targetHeight: 150)
                 }
             }
             // A pulled image clip whose bytes aren't local
@@ -9329,8 +9631,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 metaRow.addArrangedSubview(teaser)
                 body.addArrangedSubview(metaRow)
                 fullWidth(metaRow)
-            } else if let img = loadedThumb, let label = thumbnailDimsLabel(for: img) {
-                body.addArrangedSubview(label)
             }
         case "file":
             let row = NSStackView()
@@ -9523,6 +9823,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // The metadata yields first when the footer is tight —
         // until v2.11.0 the board popup was the one squeezed,
         // down to "Bo…" (Femi's Nov 18 screenshot).
+        // v2.21.0 (visual audit V4): the label used to be
+        // pinned to the footer's centre AND bounded on both
+        // sides — the centre pin meant its width could never
+        // exceed twice the SHORTER side's clearance (~56pt),
+        // so "120 characters" truncated to "120 charact…"
+        // despite free space on the other side. The label
+        // now spans the whole middle region between the
+        // board popup and the action group, and its centred
+        // alignment centres the text inside that span.
         meta.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         meta.translatesAutoresizingMaskIntoConstraints = false
         footer.addSubview(meta)
@@ -9616,10 +9925,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             stack.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             stack.widthAnchor.constraint(equalToConstant: 28),
             stack.heightAnchor.constraint(equalToConstant: 28),
-            meta.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             meta.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-            meta.leadingAnchor.constraint(greaterThanOrEqualTo: boardButton.trailingAnchor, constant: 8),
-            meta.trailingAnchor.constraint(lessThanOrEqualTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
+            meta.leadingAnchor.constraint(equalTo: boardButton.trailingAnchor, constant: 8),
+            meta.trailingAnchor.constraint(equalTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
         ])
         if let revealButton {
             NSLayoutConstraint.activate([
