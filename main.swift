@@ -2443,6 +2443,21 @@ func feedCardDiff(old: [FeedCardState], new: [FeedCardState]) -> FeedCardDiff {
     return diff
 }
 
+/// The one height every card in the feed takes (v2.21.0,
+/// visual audit V1): the tallest card's natural height,
+/// capped at the feed's own height so the document can
+/// never outgrow the viewport (the same cap
+/// applyCardHeightCap enforces per card). Until now each
+/// card kept its own natural height, so one feed mixed
+/// 131pt and 286pt cards and the short clips sat over a
+/// void. Nil when there is nothing to uniform — no
+/// cards, or a non-positive cap because the panel has
+/// not laid out yet.
+func uniformCardHeightTarget(naturalHeights: [CGFloat], cap: CGFloat) -> CGFloat? {
+    guard let tallest = naturalHeights.max(), cap > 0 else { return nil }
+    return min(tallest, cap)
+}
+
 /// The placement postcondition (v2.20.3): the feed's
 /// arranged cards are exactly the desired clips, in
 /// order — compared by the clip ids the cards carry as
@@ -2662,18 +2677,46 @@ struct ThumbnailLoadBookkeeping {
     }
 }
 
-/// The "552 × 311" line under an image card's picture: the
-/// thumbnail's own pixel size, in the exact styling rowView
-/// has always built it with. Factored out (perf audit F5)
-/// because the line is now built in two places —
-/// synchronously when the thumbnail was already cached,
-/// and at decode-landing time when it was not.
-func thumbnailDimsLabel(for img: NSImage) -> NSTextField? {
-    guard let rep = img.representations.first else { return nil }
-    let dims = NSTextField(labelWithString: "\(rep.pixelsWide) × \(rep.pixelsHigh)")
-    dims.font = NSFont.systemFont(ofSize: 11)
-    dims.textColor = .secondaryLabelColor
-    return dims
+/// The draw rect for painting a source image into a
+/// target tile aspect-FILL (v2.21.0, visual audit V7):
+/// the source scaled until it covers the tile on both
+/// axes, centred, so the overflow is cropped evenly by
+/// the tile's own bounds. Pure geometry — the rect can
+/// extend past the tile (negative origin); the caller
+/// draws it into a tile-sized image and the excess
+/// simply never lands. Degenerate inputs (a zero-sized
+/// source or tile) fall back to the plain tile rect.
+func aspectFillDrawRect(sourceWidth: CGFloat, sourceHeight: CGFloat,
+                        targetWidth: CGFloat, targetHeight: CGFloat) -> NSRect {
+    guard sourceWidth > 0, sourceHeight > 0, targetWidth > 0, targetHeight > 0 else {
+        return NSRect(x: 0, y: 0, width: max(0, targetWidth), height: max(0, targetHeight))
+    }
+    let scale = max(targetWidth / sourceWidth, targetHeight / sourceHeight)
+    let w = sourceWidth * scale
+    let h = sourceHeight * scale
+    return NSRect(x: (targetWidth - w) / 2, y: (targetHeight - h) / 2, width: w, height: h)
+}
+
+/// A copy of img re-rendered at exactly the tile's size,
+/// aspect-filled (v2.21.0, visual audit V7). An image
+/// card's tile used NSImageView's proportional scaling,
+/// which letterboxes anything whose aspect differs from
+/// the tile's — a square clip floated in a grey box with
+/// dead space either side. The derived copy matches the
+/// tile's aspect, so the view's own proportional scaling
+/// becomes a no-op and the picture fills the tile edge
+/// to edge, centre-cropped, never distorted. The cached
+/// thumbnail itself is untouched (it is shared with the
+/// link cards, which keep their proportional tiles).
+func aspectFillImage(_ img: NSImage, targetWidth: CGFloat, targetHeight: CGFloat) -> NSImage {
+    let src = img.size
+    let rect = aspectFillDrawRect(sourceWidth: src.width, sourceHeight: src.height,
+                                  targetWidth: targetWidth, targetHeight: targetHeight)
+    let out = NSImage(size: NSSize(width: targetWidth, height: targetHeight))
+    out.lockFocus()
+    img.draw(in: rect, from: NSRect(origin: .zero, size: src), operation: .copy, fraction: 1)
+    out.unlockFocus()
+    return out
 }
 
 // Tokens in ONE generic-password item, marked
@@ -4677,6 +4720,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // it and reuse the views whose key is unchanged
     // instead of rebuilding every card every time.
     var renderedCardStates: [FeedCardState] = []
+    /// The current uniform-height pins (v2.21.0, visual
+    /// audit V1): one per arranged card, replaced on every
+    /// placeCards pass — see applyUniformCardHeights.
+    var uniformCardHeightConstraints: [NSLayoutConstraint] = []
     // Set by applyTheme before its refreshList: a theme
     // change repaints every card, so the next placement
     // ignores the diff and builds the whole feed fresh.
@@ -8897,6 +8944,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         for row in builtRows where listStack.arrangedSubviews.contains(row) {
             applyCardHeightCap(row)
         }
+        // Uniform heights last (v2.21.0): every arranged
+        // card — kept, built, or self-healed — takes the
+        // one feed height.
+        applyUniformCardHeights()
         renderedCardStates = newStates
     }
 
@@ -8956,6 +9007,44 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applyCardHeightCap(_ row: NSView) {
         row.heightAnchor.constraint(lessThanOrEqualTo: scrollView.contentView.heightAnchor,
                                     constant: -2 * Self.spaceFeedInset).isActive = true
+    }
+
+    // Uniform card heights (v2.21.0, visual audit V1):
+    // every card in the feed takes the tallest card's
+    // natural height, so the row reads as one clean line
+    // of cards — footers aligned along the bottom —
+    // instead of each card ending wherever its content
+    // did, the short ones over a void. The card layout
+    // already pins the footer to the card's bottom and
+    // the body to its top, so a stretched card just
+    // breathes in the middle, exactly like the tall
+    // cards always have.
+    //
+    // Called at the end of placeCards, with every card
+    // arranged: the pins are per-card constants (no
+    // cross-view anchors, so the detached-card exception
+    // that caused the blank feed cannot recur), but the
+    // natural heights are only honest once the kept
+    // cards sit in the stack beside the new ones. The
+    // previous pass's pins come off BEFORE measuring, so
+    // a kept card's fitting height is its natural one,
+    // never last refresh's uniform target — the target
+    // can shrink as well as grow. The ≤ cap from
+    // applyCardHeightCap stays as the outer guard; the
+    // target is already capped by the same feed height.
+    func applyUniformCardHeights() {
+        for pin in uniformCardHeightConstraints { pin.isActive = false }
+        uniformCardHeightConstraints.removeAll()
+        let cards = listStack.arrangedSubviews
+        guard cards.count > 1 else { return }
+        let cap = scrollView.contentView.bounds.height - 2 * Self.spaceFeedInset
+        guard let target = uniformCardHeightTarget(naturalHeights: cards.map { $0.fittingSize.height },
+                                                   cap: cap) else { return }
+        for card in cards {
+            let pin = card.heightAnchor.constraint(equalToConstant: target)
+            pin.isActive = true
+            uniformCardHeightConstraints.append(pin)
+        }
     }
 
     func sectionLabel(_ text: String) -> NSTextField {
@@ -9472,26 +9561,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // OCR text no longer prints on the card — the wrapping
             // label grew to the full text and swamped it. The card
             // shows a "Contains text" chip + one-line teaser; the
-            // full text lives in Preview. No text → dimensions.
-            // (Computed up here because the thumbnail binding
-            // below needs to know whether a dimensions line is
-            // due when its decode lands.)
+            // full text lives in Preview. No text → just the
+            // picture; the dimensions live in the footer either
+            // way (v2.21.0 — they used to ALSO sit under the
+            // picture, printed twice).
             let ocrText = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var loadedThumb: NSImage?
             if let name = item.imageFile {
                 // Perf audit F5: a cache miss no longer decodes
                 // on this thread — the tile below stays empty
                 // for a beat and bindThumbnail sets the image
-                // when the background decode lands. The
-                // dimensions line is image-dependent, so it is
-                // added whenever the picture is: now, on a
-                // cache hit (the flow below), or at landing
-                // time on a miss (this onLoad).
-                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv, weak body] img in
-                    guard ocrText.isEmpty, let iv, let body,
-                          let idx = body.arrangedSubviews.firstIndex(of: iv),
-                          let label = thumbnailDimsLabel(for: img) else { return }
-                    body.insertArrangedSubview(label, at: idx + 1)
+                // when the background decode lands.
+                // v2.21.0 (visual audit V7): whichever way the
+                // picture arrives, it is re-rendered aspect-FILL
+                // at the tile's exact size (268 × 150 — the body
+                // width and the tile height below), so the tile
+                // shows the picture edge to edge instead of
+                // letterboxed in grey.
+                loadedThumb = bindThumbnail(forFile: name, to: iv) { [weak iv] img in
+                    guard let iv else { return }
+                    iv.image = aspectFillImage(img, targetWidth: 268, targetHeight: 150)
+                }
+                if let thumb = loadedThumb {
+                    iv.image = aspectFillImage(thumb, targetWidth: 268, targetHeight: 150)
                 }
             }
             // A pulled image clip whose bytes aren't local
@@ -9539,8 +9631,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 metaRow.addArrangedSubview(teaser)
                 body.addArrangedSubview(metaRow)
                 fullWidth(metaRow)
-            } else if let img = loadedThumb, let label = thumbnailDimsLabel(for: img) {
-                body.addArrangedSubview(label)
             }
         case "file":
             let row = NSStackView()
@@ -9733,6 +9823,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // The metadata yields first when the footer is tight —
         // until v2.11.0 the board popup was the one squeezed,
         // down to "Bo…" (Femi's Nov 18 screenshot).
+        // v2.21.0 (visual audit V4): the label used to be
+        // pinned to the footer's centre AND bounded on both
+        // sides — the centre pin meant its width could never
+        // exceed twice the SHORTER side's clearance (~56pt),
+        // so "120 characters" truncated to "120 charact…"
+        // despite free space on the other side. The label
+        // now spans the whole middle region between the
+        // board popup and the action group, and its centred
+        // alignment centres the text inside that span.
         meta.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         meta.translatesAutoresizingMaskIntoConstraints = false
         footer.addSubview(meta)
@@ -9826,10 +9925,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             stack.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             stack.widthAnchor.constraint(equalToConstant: 28),
             stack.heightAnchor.constraint(equalToConstant: 28),
-            meta.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             meta.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-            meta.leadingAnchor.constraint(greaterThanOrEqualTo: boardButton.trailingAnchor, constant: 8),
-            meta.trailingAnchor.constraint(lessThanOrEqualTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
+            meta.leadingAnchor.constraint(equalTo: boardButton.trailingAnchor, constant: 8),
+            meta.trailingAnchor.constraint(equalTo: revealButton?.leadingAnchor ?? stack.leadingAnchor, constant: -8)
         ])
         if let revealButton {
             NSLayoutConstraint.activate([
