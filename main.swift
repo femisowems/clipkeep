@@ -339,6 +339,23 @@ final class ClipStore {
         if let decoded = try? decoder.decode([ClipItem].self, from: data) {
             return (decoded, [])
         }
+        // Envelope-aware lossy fallback (v2.21.1, audit §1.2):
+        // a v2 envelope holding ONE malformed clip used to fail
+        // every path above and below — the top level is an
+        // object, not an array — and return an empty history.
+        // Decode the envelope's arrays per entry instead, so a
+        // bad clip costs itself, never the whole history.
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let envelope = object as? [String: Any],
+           let rawClips = envelope["clips"] as? [Any] {
+            func lossy(_ entries: [Any]) -> [ClipItem] {
+                entries.compactMap { entry -> ClipItem? in
+                    guard let entryData = try? JSONSerialization.data(withJSONObject: entry) else { return nil }
+                    return try? decoder.decode(ClipItem.self, from: entryData)
+                }
+            }
+            return (lossy(rawClips), lossy(envelope["tombstones"] as? [Any] ?? []))
+        }
         if let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] {
             let clips = raw.compactMap { entry -> ClipItem? in
                 guard let entryData = try? JSONSerialization.data(withJSONObject: entry) else { return nil }
@@ -347,6 +364,22 @@ final class ClipStore {
             return (clips, [])
         }
         return ([], [])
+    }
+
+    // Total decode failure (v2.21.1, audit §1.2): the data is
+    // non-empty yet no path — strict or lossy — recovers a
+    // single clip or tombstone. A legitimately empty history
+    // never lands here (an empty envelope or array decodes
+    // strictly), so true means the file is corrupt, and load()
+    // quarantines it instead of silently starting empty over
+    // the only copy.
+    static func historyDecodeFailedCompletely(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let decoder = JSONDecoder()
+        if (try? decoder.decode(HistoryFile.self, from: data)) != nil { return false }
+        if (try? decoder.decode([ClipItem].self, from: data)) != nil { return false }
+        let decoded = decodeHistory(from: data)
+        return decoded.clips.isEmpty && decoded.tombstones.isEmpty
     }
 
     // Tombstones older than the retention window are dropped for
@@ -387,8 +420,25 @@ final class ClipStore {
         autoExpireEnabled && item.isSecret && !item.isKeeper
     }
 
+    // Set by load() when the history file was corrupt
+    // (v2.21.1): the app controller surfaces it once at
+    // launch so a fresh start is never silent.
+    private(set) var historyLoadWarning: String?
+
     func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }
+        if Self.historyDecodeFailedCompletely(data) {
+            // Quarantine before starting empty (audit §1.2):
+            // the corrupt file is the only copy of whatever
+            // it held — keep it, timestamped, beside the
+            // fresh history.
+            let stamp = DateFormatter()
+            stamp.dateFormat = "yyyyMMdd-HHmmss"
+            let name = "history.corrupt-\(stamp.string(from: Date())).json"
+            try? FileManager.default.copyItem(at: fileURL,
+                                              to: baseDir.appendingPathComponent(name))
+            historyLoadWarning = "Your clip history couldn't be read, so ClipKeep started fresh. The unreadable file was kept as \(name) in ClipKeep's data folder."
+        }
         let decoded = Self.decodeHistory(from: data)
         items = decoded.clips
         // The search haystack is never persisted (it is not
@@ -482,8 +532,9 @@ final class ClipStore {
                 guard let self, let snap = self.pendingSnapshot else { return }
                 self.flushScheduled = false
                 self.pendingSnapshot = nil
-                if let data = try? JSONEncoder().encode(snap) {
-                    try? data.write(to: self.fileURL, options: .atomic)
+                if let data = try? JSONEncoder().encode(snap),
+                   (try? data.write(to: self.fileURL, options: .atomic)) != nil {
+                    self.refreshRollingBackup()
                 }
             }
         }
@@ -491,9 +542,19 @@ final class ClipStore {
 
     func saveNow() {
         let file = HistoryFile(schemaVersion: Self.currentSchemaVersion, clips: items, tombstones: tombstones)
-        if let data = try? JSONEncoder().encode(file) {
-            try? data.write(to: fileURL, options: .atomic)
+        if let data = try? JSONEncoder().encode(file),
+           (try? data.write(to: fileURL, options: .atomic)) != nil {
+            refreshRollingBackup()
         }
+    }
+
+    // One rolling backup of the last good save (v2.21.1,
+    // audit §1.2): if history.json is ever damaged between
+    // saves, the previous good state survives beside it.
+    private func refreshRollingBackup() {
+        let backup = baseDir.appendingPathComponent("history.backup.json")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.copyItem(at: fileURL, to: backup)
     }
 
     func imageURL(for item: ClipItem) -> URL? {
@@ -2929,7 +2990,7 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
             "code": code,
             "redirect_uri": AuthConfig.redirectURI,
             "code_verifier": verifier
-        ]) { [weak self] newSession in
+        ]) { [weak self] newSession, _ in
             if let newSession {
                 self?.state = .signedIn(newSession.identity)
             } else {
@@ -2976,23 +3037,53 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
             "grant_type": "refresh_token",
             "client_id": AuthConfig.clientID,
             "refresh_token": current.refreshToken
-        ]) { [weak self] newSession in
+        ]) { [weak self] newSession, failure in
             if let newSession {
                 completion(newSession.idToken)
-            } else {
+            } else if failure == .refused {
+                // The grant is dead (audit C4): the session
+                // is over — clear it exactly as before.
                 self?.session = nil
                 AuthKeychain.clear()
                 self?.state = .signedOut
+                completion(nil)
+            } else {
+                // Transient (audit C4, v2.21.1): a timeout, a
+                // DNS failure, a 5xx — weather, not a verdict.
+                // Complete nil WITHOUT touching the stored
+                // session; the next call retries the refresh.
                 completion(nil)
             }
         }
     }
 
+    // How a failed token-endpoint round trip failed
+    // (v2.21.1, audit C4). Only .refused ends a session.
+    enum TokenRequestFailure {
+        case refused    // HTTP 400 with an OAuth error body — the grant is dead
+        case transient  // transport error, 5xx, undecodable body — weather
+    }
+
+    // The refusal test, pure so the suite can pin it: a
+    // refresh is refused only when the endpoint answered
+    // (no transport failure) with HTTP 400 and an OAuth
+    // `error` field (invalid_grant and friends). Everything
+    // else — including a 400 with no error body — is
+    // transient weather.
+    static func tokenFailureKind(statusCode: Int?, transportFailed: Bool, jsonError: String?) -> TokenRequestFailure {
+        if !transportFailed, statusCode == 400, jsonError != nil { return .refused }
+        return .transient
+    }
+
     // One token-endpoint round trip, shared by the code
     // exchange and refresh. The completion runs on the main
-    // queue, with the Keychain already updated.
-    private func performTokenRequest(form: [String: String], completion: @escaping (AuthSession?) -> Void) {
-        guard let url = URL(string: AuthConfig.tokenEndpoint) else { completion(nil); return }
+    // queue, with the Keychain already updated. On failure
+    // the completion also carries the failure kind
+    // (v2.21.1, audit C4) — the refresh caller must know
+    // a refusal from weather; the code-exchange caller
+    // treats any failure the same.
+    private func performTokenRequest(form: [String: String], completion: @escaping (AuthSession?, TokenRequestFailure?) -> Void) {
+        guard let url = URL(string: AuthConfig.tokenEndpoint) else { completion(nil, .transient); return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -3000,16 +3091,20 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
             .map { "\(formEscape($0.key))=\(formEscape($0.value))" }
             .joined(separator: "&")
             .data(using: .utf8)
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             var tokens: (idToken: String, accessToken: String, refreshToken: String?, expiresIn: Double)?
+            var json: [String: Any]?
             if let data,
-               let object = try? JSONSerialization.jsonObject(with: data),
-               let json = object as? [String: Any],
+               let object = try? JSONSerialization.jsonObject(with: data) {
+                json = object as? [String: Any]
+            }
+            if let json,
                let idToken = json["id_token"] as? String,
                let accessToken = json["access_token"] as? String {
                 tokens = (idToken, accessToken, json["refresh_token"] as? String,
                           (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600)
             }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
             DispatchQueue.main.async {
                 var result: AuthSession?
                 if let tokens {
@@ -3018,7 +3113,13 @@ final class AuthManager: NSObject, ASWebAuthenticationPresentationContextProvidi
                                                 refreshToken: tokens.refreshToken,
                                                 expiresIn: tokens.expiresIn)
                 }
-                completion(result)
+                if let result {
+                    completion(result, nil)
+                } else {
+                    completion(nil, Self.tokenFailureKind(statusCode: statusCode,
+                                                          transportFailed: error != nil,
+                                                          jsonError: json?["error"] as? String))
+                }
             }
         }.resume()
     }
@@ -4805,6 +4906,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshSyncView()
         auth.refreshIfNeeded()
         checkForUpdate()
+        // Corrupt-history notice (v2.21.1, audit §1.2): if
+        // the store quarantined an unreadable history file
+        // at load, say so once — a fresh start must never
+        // be silent. Deferred a beat so the panel and menu
+        // exist before the modal.
+        if let warning = store.historyLoadWarning {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                let alert = NSAlert()
+                alert.messageText = "Clip history couldn't be read"
+                alert.informativeText = warning
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
         registerHotKeys()
         installKeyMonitor()
 
@@ -6204,6 +6320,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return out.split(separator: " ").first.map(String.init)?.lowercased()
     }
 
+    // The bundle-identity test (v2.21.1, audit C5), pure so
+    // the suite can pin it: the staged bundle is the promised
+    // update only when its bundle ID and short version both
+    // match the feed's.
+    static func updateBundleMatches(info: [String: Any]?, expectedVersion: String, expectedBundleID: String) -> Bool {
+        guard let info else { return false }
+        return (info["CFBundleIdentifier"] as? String) == expectedBundleID
+            && (info["CFBundleShortVersionString"] as? String) == expectedVersion
+    }
+
     // Replace the running app with the downloaded one: unzip to
     // a staging folder, then a detached script waits for this
     // process to exit, swaps the bundles (keeping a backup until
@@ -6221,10 +6347,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // delegate returns, so move it into staging first.
         let stagedZip = stage.appendingPathComponent("update.zip")
         try fm.copyItem(at: zipURL, to: stagedZip)
-        if let expected = expectedSHA256, !expected.isEmpty {
-            guard let actual = sha256(ofFile: stagedZip), actual == expected.lowercased() else {
-                throw NSError(domain: "ClipKeepUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "checksum mismatch — the download was discarded"])
-            }
+        // The checksum is required, not optional (v2.21.1,
+        // audit C5): every feed since v2.6.1 carries one, so
+        // a feed without one is not a feed we install from.
+        guard let expected = expectedSHA256, !expected.isEmpty else {
+            throw NSError(domain: "ClipKeepUpdate", code: 4, userInfo: [NSLocalizedDescriptionKey: "the update feed didn't include a checksum — the download was discarded"])
+        }
+        guard let actual = sha256(ofFile: stagedZip), actual == expected.lowercased() else {
+            throw NSError(domain: "ClipKeepUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "checksum mismatch — the download was discarded"])
         }
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -6238,6 +6368,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard fm.fileExists(atPath: newApp.path) else {
             throw NSError(domain: "ClipKeepUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "the download didn't contain the app"])
         }
+        // Verify the bundle is the app the feed promised
+        // (v2.21.1, audit C5): bundle ID and version must
+        // match before anything is swapped — existence at
+        // the extraction root was the only check before.
+        let stagedInfo = (try? Data(contentsOf: newApp.appendingPathComponent("Contents/Info.plist")))
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
+        guard Self.updateBundleMatches(info: stagedInfo, expectedVersion: version,
+                                       expectedBundleID: Bundle.main.bundleIdentifier ?? "io.starterdev.clipkeep") else {
+            throw NSError(domain: "ClipKeepUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "the download isn't the expected app — it was discarded"])
+        }
         let current = Bundle.main.bundlePath
         let backup = current + ".bak"
         let script = """
@@ -6250,7 +6390,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
           open "\(current)"
         else
           mv "\(backup)" "\(current)"
-          open "\(newApp.path)"
+          open "\(current)"
         fi
         """
         let scriptURL = stage.appendingPathComponent("swap.sh")

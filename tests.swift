@@ -1687,6 +1687,52 @@ struct ClipKeepTests {
                                  targetWidth: 268, targetHeight: 150)
                 == NSRect(x: 0, y: 0, width: 268, height: 150))
 
+        // Audit-fix bundle (v2.21.1) — C4: a token refresh is
+        // refused only on an answered HTTP 400 carrying an
+        // OAuth error; everything else is transient weather
+        // and must not end the session.
+        check("refresh: 400 with an OAuth error is a refusal",
+              AuthManager.tokenFailureKind(statusCode: 400, transportFailed: false, jsonError: "invalid_grant") == .refused)
+        check("refresh: 400 without an error body is weather",
+              AuthManager.tokenFailureKind(statusCode: 400, transportFailed: false, jsonError: nil) == .transient)
+        check("refresh: a 5xx with an error body is weather",
+              AuthManager.tokenFailureKind(statusCode: 500, transportFailed: false, jsonError: "server_error") == .transient)
+        check("refresh: a transport failure is weather even at 400",
+              AuthManager.tokenFailureKind(statusCode: 400, transportFailed: true, jsonError: "invalid_grant") == .transient)
+        check("refresh: no response at all is weather",
+              AuthManager.tokenFailureKind(statusCode: nil, transportFailed: true, jsonError: nil) == .transient)
+
+        // C5: the staged update bundle must be the promised
+        // app — bundle ID and version both match.
+        let goodInfo: [String: Any] = ["CFBundleIdentifier": "io.starterdev.clipkeep",
+                                       "CFBundleShortVersionString": "2.21.1"]
+        check("updater: a matching bundle passes",
+              AppController.updateBundleMatches(info: goodInfo, expectedVersion: "2.21.1", expectedBundleID: "io.starterdev.clipkeep"))
+        check("updater: a wrong version fails",
+              !AppController.updateBundleMatches(info: goodInfo, expectedVersion: "2.21.0", expectedBundleID: "io.starterdev.clipkeep"))
+        check("updater: a wrong bundle ID fails",
+              !AppController.updateBundleMatches(info: goodInfo, expectedVersion: "2.21.1", expectedBundleID: "com.example.other"))
+        check("updater: an unreadable plist fails",
+              !AppController.updateBundleMatches(info: nil, expectedVersion: "2.21.1", expectedBundleID: "io.starterdev.clipkeep"))
+
+        // §1.2: a v2 envelope with one malformed clip decodes
+        // lossily per entry — the good clips and tombstones
+        // survive; only the bad entries are lost.
+        let mixedEnvelope = """
+        {"schemaVersion":2,"clips":[{"id":"good","kind":"text","text":"kept","imageFile":null,"createdAt":42,"pinned":false},{"id":"bad"}],"tombstones":[{"id":"gone","kind":"text","text":"deleted","imageFile":null,"createdAt":43,"pinned":false},{"nope":1}]}
+        """
+        let mixed = ClipStore.decodeHistory(from: Data(mixedEnvelope.utf8))
+        checkEqual("envelope: the good clip survives a malformed sibling", mixed.clips.map { $0.id }, ["good"])
+        checkEqual("envelope: the good tombstone survives a malformed sibling", mixed.tombstones.map { $0.id }, ["gone"])
+        check("envelope: a partially recoverable file is not a total failure",
+              !ClipStore.historyDecodeFailedCompletely(Data(mixedEnvelope.utf8)))
+        check("envelope: garbage is a total failure",
+              ClipStore.historyDecodeFailedCompletely(Data("not json at all".utf8)))
+        check("envelope: an empty file is not a failure",
+              !ClipStore.historyDecodeFailedCompletely(Data()))
+        check("envelope: a valid empty envelope is not a failure",
+              !ClipStore.historyDecodeFailedCompletely(Data("{\"schemaVersion\":2,\"clips\":[],\"tombstones\":[]}".utf8)))
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
