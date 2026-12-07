@@ -300,13 +300,36 @@ final class ClipStore {
 
     // The name snippets' {myName} placeholder fills with
     // (roadmap #8). Settings → General binds a text field
-    // to this key. Empty (the default) leaves {myName}
-    // literal at paste time, like an unanswered question —
-    // the user learns the setting exists from the snippet
-    // that didn't fill.
+    // to this key. Empty (the default) makes {myName} an
+    // asked placeholder — the fill-in sheet asks for it
+    // like any other name (finalize round).
     var snippetName: String {
         get { defaults.string(forKey: "ClipKeepSnippetName") ?? "" }
         set { defaults.set(newValue, forKey: "ClipKeepSnippetName") }
+    }
+
+    // Remembered snippet answers (finalize round): the
+    // last value a paste used for each placeholder of
+    // each snippet, keyed clip id → name → value. LOCAL
+    // ONLY — deliberately not a sync key: the answers are
+    // one person's on this Mac, not part of the template,
+    // so the phone neither sends nor receives them.
+    var snippetAnswers: [String: [String: String]] {
+        get { defaults.dictionary(forKey: "ClipKeepSnippetAnswers") as? [String: [String: String]] ?? [:] }
+        set { defaults.set(newValue, forKey: "ClipKeepSnippetAnswers") }
+    }
+
+    func rememberedSnippetAnswers(for clipID: String) -> [String: String] {
+        snippetAnswers[clipID] ?? [:]
+    }
+
+    func rememberSnippetAnswers(for clipID: String, values: [String: String]) {
+        let existing = rememberedSnippetAnswers(for: clipID)
+        let merged = snippetAnswersMerging(existing: existing, used: values)
+        guard merged != existing else { return }
+        var all = snippetAnswers
+        all[clipID] = merged
+        snippetAnswers = all
     }
 
     var boards: [String] {
@@ -1640,15 +1663,21 @@ func trimmedText(_ text: String) -> String {
 //
 // Placeholder substitution for clips marked as snippets.
 // The semantics deliberately match the mobile client's
-// Phase 1 engine (clipkeep-mobile src/lib/snippets.ts), so
-// a snippet written on one device resolves the same on the
-// other: a placeholder is {word} with word = [A-Za-z0-9_]+;
-// {date}, {time} and {clipboard} fill themselves (AUTO);
-// {myName} is AUTO here too, from the Settings → General
-// name (the phone still asks for it — it has no profile
-// name yet); every other name is ASKED, typed at paste
-// time. An asked placeholder with no value (missing or
-// empty) stays literal in the output, so a live preview
+// engine (clipkeep-mobile src/lib/snippets.ts), so a
+// snippet written on one device resolves the same on the
+// other: a placeholder is {word} or {word:default} with
+// word = [A-Za-z0-9_]+ — the first ":" splits the name
+// from the default, which runs to the closing brace and
+// is trimmed. {date}, {time} and {clipboard} fill
+// themselves (AUTO); {myName} is AUTO too, from the
+// Settings → General name — but only while a name is
+// set: with none, {myName} is ASKED like any other name
+// (the phone asks for it the same way). A default written
+// on an AUTO name is ignored. Every other name is ASKED,
+// typed at paste time; the fill-in field starts from the
+// remembered answer for that snippet, else the declared
+// default. An asked placeholder with no value and no
+// default stays literal in the output, so a live preview
 // always shows what is still missing. The two format
 // functions are hand-rolled like the phone's, so the
 // strings are identical whatever the device's locale.
@@ -1669,14 +1698,18 @@ func snippetPlaceholderNameIsValid(_ name: String) -> Bool {
     !name.isEmpty && name.allSatisfy(isSnippetWordChar)
 }
 
-/// One recognised placeholder: its name and the range it
-/// occupies (braces included). The scanner both public
-/// entry points share — a "{" starts a candidate, word
-/// characters follow, and only an immediate "}" closes
-/// it; anything else (empty braces, a space, a missing
-/// brace) is ordinary text and is never a placeholder.
-private func scanSnippetPlaceholders(_ text: String) -> [(name: String, range: Range<String.Index>)] {
-    var found: [(name: String, range: Range<String.Index>)] = []
+/// One recognised placeholder: its name, the default it
+/// declares (nil for a plain {word}), and the range it
+/// occupies (braces included). The scanner every entry
+/// point shares — a "{" starts a candidate, word
+/// characters follow, and then either an immediate "}"
+/// closes a plain placeholder or a ":" opens a default,
+/// which runs to the next "}" and may not contain a "{";
+/// anything else (empty braces, a space, a missing
+/// brace, an unterminated default) is ordinary text and
+/// is never a placeholder.
+private func scanSnippetPlaceholders(_ text: String) -> [(name: String, defaultValue: String?, range: Range<String.Index>)] {
+    var found: [(name: String, defaultValue: String?, range: Range<String.Index>)] = []
     var i = text.startIndex
     while i < text.endIndex {
         if text[i] == "{" {
@@ -1686,10 +1719,29 @@ private func scanSnippetPlaceholders(_ text: String) -> [(name: String, range: R
                 name.append(text[j])
                 j = text.index(after: j)
             }
-            if !name.isEmpty, j < text.endIndex, text[j] == "}" {
-                found.append((name, i..<text.index(after: j)))
-                i = text.index(after: j)
-                continue
+            if !name.isEmpty, j < text.endIndex {
+                if text[j] == "}" {
+                    found.append((name, nil, i..<text.index(after: j)))
+                    i = text.index(after: j)
+                    continue
+                }
+                if text[j] == ":" {
+                    var k = text.index(after: j)
+                    var rawDefault = ""
+                    var closed = false
+                    while k < text.endIndex {
+                        if text[k] == "}" { closed = true; break }
+                        if text[k] == "{" { break }
+                        rawDefault.append(text[k])
+                        k = text.index(after: k)
+                    }
+                    if closed {
+                        let def = rawDefault.trimmingCharacters(in: .whitespacesAndNewlines)
+                        found.append((name, def, i..<text.index(after: k)))
+                        i = text.index(after: k)
+                        continue
+                    }
+                }
             }
         }
         i = text.index(after: i)
@@ -1707,9 +1759,33 @@ func snippetPlaceholders(_ text: String) -> [String] {
     return names
 }
 
+/// The default each placeholder declares, keyed by name:
+/// {word:default}. When a name repeats with different
+/// defaults, the FIRST one wins — the fill-in sheet and
+/// the resolver both read from this one reading of the
+/// template, so they can never disagree.
+func snippetPlaceholderDefaults(_ text: String) -> [String: String] {
+    var defaults: [String: String] = [:]
+    for hit in scanSnippetPlaceholders(text) {
+        if let def = hit.defaultValue, defaults[hit.name] == nil {
+            defaults[hit.name] = def
+        }
+    }
+    return defaults
+}
+
+/// Whether `name` fills itself for a paste, given the
+/// configured name: the AUTO names do, except {myName},
+/// which is AUTO only while a name is set — with none it
+/// is asked like any other name (finalize round).
+func snippetResolvesAutomatically(_ name: String, configuredName: String) -> Bool {
+    if name == "myName" { return !configuredName.isEmpty }
+    return snippetIsAutoPlaceholder(name)
+}
+
 /// The placeholders the user must supply a value for.
-func snippetAskedPlaceholders(_ text: String) -> [String] {
-    snippetPlaceholders(text).filter { !snippetIsAutoPlaceholder($0) }
+func snippetAskedPlaceholders(_ text: String, myName: String) -> [String] {
+    snippetPlaceholders(text).filter { !snippetResolvesAutomatically($0, configuredName: myName) }
 }
 
 /// "Dec 7, 2026" — hand-rolled, identical on every device.
@@ -1732,9 +1808,9 @@ func formatSnippetTime(_ date: Date) -> String {
 
 /// The AUTO values for one resolution, from the caller's
 /// reads (the pasteboard string is read BEFORE the paste
-/// writes over it). An empty name stays out of the map, so
-/// {myName} resolves literal — the same "no value yet"
-/// rule asked placeholders follow.
+/// writes over it). An empty name stays out of the map:
+/// with no name set, {myName} is asked at paste time
+/// instead (see snippetResolvesAutomatically).
 func snippetAutoValues(clipboardText: String, myName: String, now: Date) -> [String: String] {
     var values = ["date": formatSnippetDate(now),
                   "time": formatSnippetTime(now),
@@ -1743,32 +1819,85 @@ func snippetAutoValues(clipboardText: String, myName: String, now: Date) -> [Str
     return values
 }
 
-/// Produce the finished text. An asked value that is
+/// Produce the finished text, plus the ranges in it
+/// (Character-offset spans converted at the end) of the
+/// placeholders that stayed literal — the fill-in preview
+/// accents those, so what's still missing is visible
+/// before Paste, not after. An asked value that is
 /// present and non-empty wins; an AUTO name resolves from
-/// `autos`; anything else — an asked placeholder with no
-/// value yet, an AUTO name the caller had no value for —
-/// stays literal, braces and all. All occurrences are
-/// replaced, and non-placeholder braces pass through
-/// untouched.
-func resolveSnippet(_ text: String, askedValues: [String: String],
-                    autos: [String: String]) -> String {
+/// `autos`; an asked name with neither falls back to the
+/// default its template declares (a default on an AUTO
+/// name is ignored); anything else stays literal, braces
+/// and all. All occurrences are replaced, and
+/// non-placeholder braces pass through untouched.
+func resolveSnippetAnnotated(_ text: String, askedValues: [String: String],
+                             autos: [String: String]) -> (text: String, unresolved: [Range<String.Index>]) {
     let hits = scanSnippetPlaceholders(text)
-    guard !hits.isEmpty else { return text }
+    guard !hits.isEmpty else { return (text, []) }
     var out = ""
+    var outLength = 0   // Characters of `out` so far
+    var literalSpans: [(start: Int, length: Int)] = []
     var cursor = text.startIndex
     for hit in hits {
-        out += text[cursor..<hit.range.lowerBound]
+        let before = text[cursor..<hit.range.lowerBound]
+        out += before
+        outLength += before.count
         if let asked = askedValues[hit.name], !asked.isEmpty {
             out += asked
+            outLength += asked.count
         } else if snippetIsAutoPlaceholder(hit.name), let auto = autos[hit.name] {
             out += auto
+            outLength += auto.count
+        } else if !snippetIsAutoPlaceholder(hit.name), let def = hit.defaultValue, !def.isEmpty {
+            out += def
+            outLength += def.count
         } else {
-            out += text[hit.range]
+            let raw = text[hit.range]
+            literalSpans.append((start: outLength, length: raw.count))
+            out += raw
+            outLength += raw.count
         }
         cursor = hit.range.upperBound
     }
     out += text[cursor...]
-    return out
+    let unresolved = literalSpans.map { span -> Range<String.Index> in
+        let start = out.index(out.startIndex, offsetBy: span.start)
+        return start..<out.index(start, offsetBy: span.length)
+    }
+    return (out, unresolved)
+}
+
+/// Produce the finished text (resolveSnippetAnnotated
+/// without the literal-placeholder ranges).
+func resolveSnippet(_ text: String, askedValues: [String: String],
+                    autos: [String: String]) -> String {
+    resolveSnippetAnnotated(text, askedValues: askedValues, autos: autos).text
+}
+
+/// The value a paste actually used for one asked name:
+/// the field's text, or — when the field was left empty —
+/// the default the template declared.
+func snippetEffectiveAskedValue(fieldValue: String?, declaredDefault: String?) -> String {
+    if let fieldValue, !fieldValue.isEmpty { return fieldValue }
+    if let declaredDefault, !declaredDefault.isEmpty { return declaredDefault }
+    return ""
+}
+
+/// Where a fill-in field starts: the remembered answer
+/// for this snippet, else the declared default, else blank.
+func snippetFieldPrefill(remembered: String?, declaredDefault: String?) -> String {
+    if let remembered, !remembered.isEmpty { return remembered }
+    if let declaredDefault, !declaredDefault.isEmpty { return declaredDefault }
+    return ""
+}
+
+/// Merge the values a paste used into a snippet's
+/// remembered answers. An empty used value never erases
+/// a memory — clearing a field isn't an answer.
+func snippetAnswersMerging(existing: [String: String], used: [String: String]) -> [String: String] {
+    var merged = existing
+    for (name, value) in used where !value.isEmpty { merged[name] = value }
+    return merged
 }
 
 // MARK: - Auth (v2.18.0)
@@ -6044,7 +6173,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // cleared wherever a clip becomes one), so this
         // path never meets the secret expiry below.
         if item.isSnippet, let template = item.text {
-            let asked = snippetAskedPlaceholders(template)
+            let asked = snippetAskedPlaceholders(template, myName: store.snippetName)
             if !asked.isEmpty {
                 presentSnippetFillIn(item, asked: asked)
                 return
@@ -6224,6 +6353,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let headline = NSTextField(labelWithString: "Fill in the snippet")
         headline.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         stack.addArrangedSubview(headline)
+        // Finalize round: each field starts from this
+        // snippet's remembered answer for the placeholder,
+        // else the default the template declares.
+        let declaredDefaults = snippetPlaceholderDefaults(item.text ?? "")
+        let remembered = store.rememberedSnippetAnswers(for: item.id)
         var firstField: NSTextField?
         for name in asked {
             let row = NSStackView()
@@ -6237,6 +6371,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             let field = NSTextField()
             field.font = NSFont.systemFont(ofSize: 12.5)
             field.widthAnchor.constraint(equalToConstant: 290).isActive = true
+            field.stringValue = snippetFieldPrefill(remembered: remembered[name],
+                                                    declaredDefault: declaredDefaults[name])
             field.delegate = self
             row.addArrangedSubview(field)
             snippetSheetFields[name] = field
@@ -6282,9 +6418,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func updateSnippetSheetPreview() {
         guard let id = snippetSheetItemID,
               let item = store.items.first(where: { $0.id == id }),
-              let template = item.text else { return }
-        snippetSheetPreviewLabel?.stringValue = resolveSnippet(template, askedValues: snippetSheetValues(),
-                                                               autos: snippetSheetAutos)
+              let template = item.text,
+              let label = snippetSheetPreviewLabel else { return }
+        // Finalize round: placeholders that will still be
+        // literal in the pasted text are accented in the
+        // preview, so what's missing is visible before
+        // Paste, not discovered after it.
+        let resolved = resolveSnippetAnnotated(template, askedValues: snippetSheetValues(),
+                                               autos: snippetSheetAutos)
+        let attributed = NSMutableAttributedString(string: resolved.text)
+        attributed.addAttribute(.font, value: NSFont.systemFont(ofSize: 12),
+                                range: NSRange(location: 0, length: (resolved.text as NSString).length))
+        for span in resolved.unresolved {
+            attributed.addAttribute(.foregroundColor, value: currentTheme.accent,
+                                    range: NSRange(span, in: resolved.text))
+        }
+        label.attributedStringValue = attributed
     }
 
     @objc func snippetSheetPasteClicked() {
@@ -6294,9 +6443,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             snippetSheetWindow?.orderOut(nil)
             return
         }
+        // Finalize round: remember the values this paste
+        // used — the field's text, or the declared default
+        // when the field was left empty — so the next fill
+        // of this snippet starts from them.
+        let fields = snippetSheetValues()
+        let declaredDefaults = snippetPlaceholderDefaults(template)
+        var used: [String: String] = [:]
+        for name in fields.keys {
+            let value = snippetEffectiveAskedValue(fieldValue: fields[name],
+                                                   declaredDefault: declaredDefaults[name])
+            if !value.isEmpty { used[name] = value }
+        }
+        store.rememberSnippetAnswers(for: id, values: used)
         var resolved = item
         resolved.isSnippet = false
-        resolved.text = resolveSnippet(template, askedValues: snippetSheetValues(), autos: snippetSheetAutos)
+        resolved.text = resolveSnippet(template, askedValues: fields, autos: snippetSheetAutos)
         snippetSheetWindow?.orderOut(nil)
         pasteBack(resolved)
     }
@@ -6899,7 +7061,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 custom.font = NSFont.systemFont(ofSize: 11)
                 chips.addArrangedSubview(custom)
                 stack.addArrangedSubview(chips)
-                let chipNote = NSTextField(labelWithString: "Insert a placeholder at the cursor — {date}, {time}, {clipboard} and {myName} fill themselves when you paste; any other name asks.")
+                let chipNote = NSTextField(labelWithString: "Insert a placeholder at the cursor — {date}, {time}, {clipboard} and {myName} fill themselves when you paste; any other name asks. A Custom placeholder can carry a default, like {city:Toronto}.")
                 chipNote.font = NSFont.systemFont(ofSize: 11)
                 chipNote.textColor = .secondaryLabelColor
                 stack.addArrangedSubview(chipNote)
@@ -6990,18 +7152,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     @objc func previewInsertCustomPlaceholder(_ sender: NSButton) {
         let alert = NSAlert()
         alert.messageText = "Custom placeholder"
-        alert.informativeText = "Name it with letters, digits and underscores. You'll be asked for its value each time you paste this snippet."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        field.placeholderString = "e.g. clientName"
-        alert.accessoryView = field
+        alert.informativeText = "Name it with letters, digits and underscores. You'll be asked for its value each time you paste this snippet — or give it a default, and the fill-in field starts with that."
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 58))
+        let field = NSTextField(frame: NSRect(x: 0, y: 34, width: 240, height: 24))
+        field.placeholderString = "Name — e.g. clientName"
+        container.addSubview(field)
+        let defaultField = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        defaultField.placeholderString = "Default (optional) — e.g. Toronto"
+        container.addSubview(defaultField)
+        alert.accessoryView = container
         alert.addButton(withTitle: "Insert")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if snippetPlaceholderNameIsValid(name) {
-            insertIntoPreviewEditor("{\(name)}")
-        }
+        let defaultValue = defaultField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A default lives inside the braces, so it can't
+        // carry braces of its own (the shared grammar).
+        guard snippetPlaceholderNameIsValid(name),
+              !defaultValue.contains("{"), !defaultValue.contains("}") else { return }
+        insertIntoPreviewEditor(defaultValue.isEmpty ? "{\(name)}" : "{\(name):\(defaultValue)}")
     }
 
     @objc func previewSaveClicked() {
