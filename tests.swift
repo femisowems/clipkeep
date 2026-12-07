@@ -1744,28 +1744,28 @@ struct ClipKeepTests {
                    snippetAskedPlaceholders("Hi {name}, {date} {time} {clipboard} {myName} and {client}", myName: "Femi"),
                    ["name", "client"])
         checkEqual("snippet: an asked value is substituted",
-                   resolveSnippet("Hi {name}!", askedValues: ["name": "Ada"], autos: [:]),
+                   resolveSnippet("Hi {name}!", askedValues: ["name": "Ada"], autos: [:], configuredName: ""),
                    "Hi Ada!")
         checkEqual("snippet: a missing asked value stays literal",
-                   resolveSnippet("Hi {name}!", askedValues: [:], autos: [:]),
+                   resolveSnippet("Hi {name}!", askedValues: [:], autos: [:], configuredName: ""),
                    "Hi {name}!")
         checkEqual("snippet: an empty asked value stays literal",
-                   resolveSnippet("Hi {name}!", askedValues: ["name": ""], autos: [:]),
+                   resolveSnippet("Hi {name}!", askedValues: ["name": ""], autos: [:], configuredName: ""),
                    "Hi {name}!")
         checkEqual("snippet: autos resolve from the autos map",
                    resolveSnippet("On {date} at {time}", askedValues: [:],
-                                  autos: ["date": "Dec 7, 2026", "time": "4:22 PM"]),
+                                  autos: ["date": "Dec 7, 2026", "time": "4:22 PM"], configuredName: ""),
                    "On Dec 7, 2026 at 4:22 PM")
         checkEqual("snippet: every occurrence is replaced",
-                   resolveSnippet("{x} and {x}", askedValues: ["x": "v"], autos: [:]),
+                   resolveSnippet("{x} and {x}", askedValues: ["x": "v"], autos: [:], configuredName: ""),
                    "v and v")
         checkEqual("snippet: non-placeholder braces pass through untouched",
                    resolveSnippet("a {} b {not closed c {two words} d {end",
-                                  askedValues: ["two": "X"], autos: [:]),
+                                  askedValues: ["two": "X"], autos: [:], configuredName: ""),
                    "a {} b {not closed c {two words} d {end")
         checkEqual("snippet: clipboard + myName resolve as autos",
                    resolveSnippet("— {myName}, clip: {clipboard}", askedValues: [:],
-                                  autos: ["myName": "Femi", "clipboard": "XYZ"]),
+                                  autos: ["myName": "Femi", "clipboard": "XYZ"], configuredName: "Femi"),
                    "— Femi, clip: XYZ")
         check("snippet: the auto set is exactly date/time/clipboard/myName",
               snippetIsAutoPlaceholder("date") && snippetIsAutoPlaceholder("time")
@@ -1816,35 +1816,43 @@ struct ClipKeepTests {
         checkEqual("snippet defaults: an unterminated default is not a placeholder",
                    snippetPlaceholders("{word:unclosed"), [])
         checkEqual("snippet defaults: resolution falls back to the default",
-                   resolveSnippet("Off to {city:Toronto}", askedValues: [:], autos: [:]),
+                   resolveSnippet("Off to {city:Toronto}", askedValues: [:], autos: [:], configuredName: ""),
                    "Off to Toronto")
         checkEqual("snippet defaults: an empty field falls back to the default",
-                   resolveSnippet("Off to {city:Toronto}", askedValues: ["city": ""], autos: [:]),
+                   resolveSnippet("Off to {city:Toronto}", askedValues: ["city": ""], autos: [:], configuredName: ""),
                    "Off to Toronto")
         checkEqual("snippet defaults: a typed value beats the default",
-                   resolveSnippet("Off to {city:Toronto}", askedValues: ["city": "Ottawa"], autos: [:]),
+                   resolveSnippet("Off to {city:Toronto}", askedValues: ["city": "Ottawa"], autos: [:], configuredName: ""),
                    "Off to Ottawa")
         checkEqual("snippet defaults: a default on an auto name is ignored (the auto value wins)",
-                   resolveSnippet("On {date:tomorrow}", askedValues: [:], autos: ["date": "Dec 7, 2026"]),
+                   resolveSnippet("On {date:tomorrow}", askedValues: [:], autos: ["date": "Dec 7, 2026"], configuredName: ""),
                    "On Dec 7, 2026")
         checkEqual("snippet defaults: a default on an auto name is ignored (no auto value, stays literal)",
-                   resolveSnippet("On {date:tomorrow}", askedValues: [:], autos: [:]),
+                   resolveSnippet("On {date:tomorrow}", askedValues: [:], autos: [:], configuredName: ""),
                    "On {date:tomorrow}")
         checkEqual("snippet myName: asked when no name is configured",
                    snippetAskedPlaceholders("— {myName}", myName: ""), ["myName"])
         checkEqual("snippet myName: auto when a name is configured",
                    snippetAskedPlaceholders("— {myName}", myName: "Femi"), [])
         checkEqual("snippet myName: an asked answer resolves when no name is configured",
-                   resolveSnippet("— {myName}", askedValues: ["myName": "Femi"], autos: [:]),
+                   resolveSnippet("— {myName}", askedValues: ["myName": "Femi"], autos: [:], configuredName: ""),
+                   "— Femi")
+        checkEqual("snippet myName: a declared default is the fallback when no name is configured and the field is cleared",
+                   resolveSnippet("— {myName:Friend}", askedValues: ["myName": ""], autos: [:], configuredName: ""),
+                   "— Friend")
+        checkEqual("snippet myName: a configured name beats the declared default",
+                   resolveSnippet("— {myName:Friend}", askedValues: [:],
+                                  autos: ["myName": "Femi"], configuredName: "Femi"),
                    "— Femi")
         let annotated = resolveSnippetAnnotated("Hi {name}, off to {city:Toronto} on {date}",
-                                                askedValues: [:], autos: ["date": "Dec 7, 2026"])
+                                                askedValues: [:], autos: ["date": "Dec 7, 2026"],
+                                                configuredName: "")
         checkEqual("snippet annotated: the resolved text matches resolveSnippet",
                    annotated.text, "Hi {name}, off to Toronto on Dec 7, 2026")
         checkEqual("snippet annotated: the unresolved ranges are the literal placeholders",
                    annotated.unresolved.map { String(annotated.text[$0]) }, ["{name}"])
         check("snippet annotated: nothing unresolved when everything resolves",
-              resolveSnippetAnnotated("Hi {name}", askedValues: ["name": "Ada"], autos: [:]).unresolved.isEmpty)
+              resolveSnippetAnnotated("Hi {name}", askedValues: ["name": "Ada"], autos: [:], configuredName: "").unresolved.isEmpty)
         checkEqual("snippet prefill: a remembered answer wins over the default",
                    snippetFieldPrefill(remembered: "Ada", declaredDefault: "Toronto"), "Ada")
         checkEqual("snippet prefill: the default fills in when nothing is remembered",

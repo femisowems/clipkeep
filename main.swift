@@ -1826,12 +1826,17 @@ func snippetAutoValues(clipboardText: String, myName: String, now: Date) -> [Str
 /// before Paste, not after. An asked value that is
 /// present and non-empty wins; an AUTO name resolves from
 /// `autos`; an asked name with neither falls back to the
-/// default its template declares (a default on an AUTO
-/// name is ignored); anything else stays literal, braces
-/// and all. All occurrences are replaced, and
-/// non-placeholder braces pass through untouched.
+/// default its template declares; anything else stays
+/// literal, braces and all. A default on a name that
+/// resolves automatically is ignored — {myName} included
+/// while a name is configured; with none configured
+/// {myName} is asked, so its default counts like any
+/// asked name's (the phone's rule). All occurrences are
+/// replaced, and non-placeholder braces pass through
+/// untouched.
 func resolveSnippetAnnotated(_ text: String, askedValues: [String: String],
-                             autos: [String: String]) -> (text: String, unresolved: [Range<String.Index>]) {
+                             autos: [String: String],
+                             configuredName: String) -> (text: String, unresolved: [Range<String.Index>]) {
     let hits = scanSnippetPlaceholders(text)
     guard !hits.isEmpty else { return (text, []) }
     var out = ""
@@ -1848,7 +1853,8 @@ func resolveSnippetAnnotated(_ text: String, askedValues: [String: String],
         } else if snippetIsAutoPlaceholder(hit.name), let auto = autos[hit.name] {
             out += auto
             outLength += auto.count
-        } else if !snippetIsAutoPlaceholder(hit.name), let def = hit.defaultValue, !def.isEmpty {
+        } else if !snippetResolvesAutomatically(hit.name, configuredName: configuredName),
+                  let def = hit.defaultValue, !def.isEmpty {
             out += def
             outLength += def.count
         } else {
@@ -1870,8 +1876,9 @@ func resolveSnippetAnnotated(_ text: String, askedValues: [String: String],
 /// Produce the finished text (resolveSnippetAnnotated
 /// without the literal-placeholder ranges).
 func resolveSnippet(_ text: String, askedValues: [String: String],
-                    autos: [String: String]) -> String {
-    resolveSnippetAnnotated(text, askedValues: askedValues, autos: autos).text
+                    autos: [String: String], configuredName: String) -> String {
+    resolveSnippetAnnotated(text, askedValues: askedValues, autos: autos,
+                            configuredName: configuredName).text
 }
 
 /// The value a paste actually used for one asked name:
@@ -6180,7 +6187,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             }
             var resolved = item
             resolved.isSnippet = false
-            resolved.text = resolveSnippet(template, askedValues: [:], autos: snippetAutos())
+            resolved.text = resolveSnippet(template, askedValues: [:], autos: snippetAutos(),
+                                           configuredName: store.snippetName)
             pasteBack(resolved, fromStack: fromStack)
             return
         }
@@ -6425,7 +6433,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // preview, so what's missing is visible before
         // Paste, not discovered after it.
         let resolved = resolveSnippetAnnotated(template, askedValues: snippetSheetValues(),
-                                               autos: snippetSheetAutos)
+                                               autos: snippetSheetAutos,
+                                               configuredName: store.snippetName)
         let attributed = NSMutableAttributedString(string: resolved.text)
         attributed.addAttribute(.font, value: NSFont.systemFont(ofSize: 12),
                                 range: NSRange(location: 0, length: (resolved.text as NSString).length))
@@ -6458,7 +6467,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         store.rememberSnippetAnswers(for: id, values: used)
         var resolved = item
         resolved.isSnippet = false
-        resolved.text = resolveSnippet(template, askedValues: fields, autos: snippetSheetAutos)
+        resolved.text = resolveSnippet(template, askedValues: fields, autos: snippetSheetAutos,
+                                       configuredName: store.snippetName)
         snippetSheetWindow?.orderOut(nil)
         pasteBack(resolved)
     }
