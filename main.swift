@@ -65,6 +65,14 @@ struct ClipItem: Codable {
     // Bool, and a plain `= false` default does NOT make
     // synthesized decoding tolerate a missing key.
     var isSecret: Bool = false
+    // Snippets (roadmap #8): a text/link clip marked as a
+    // reusable template. Pasting it resolves its {placeholders}
+    // first (see the snippet engine in the Text helpers). A
+    // plain Bool like isSecret, decoded the same tolerant way —
+    // older history files have no key for it. A secret clip is
+    // never a snippet: the marking action refuses secrets (they
+    // never sync, and a template's text is meant to travel).
+    var isSnippet: Bool = false
     // The cached search haystack (perf audit F3): the four
     // fields a query matches against — text, ocrText,
     // sourceApp, filePath — lowercased once when the clip's
@@ -91,6 +99,7 @@ struct ClipItem: Codable {
         case updatedAt, originDevice, originPlatform
         case remoteImageSHA256, remoteImageKey, remoteFileName
         case isSecret
+        case isSnippet
     }
 
     var effectiveUpdatedAt: Double { updatedAt ?? createdAt }
@@ -195,6 +204,7 @@ extension ClipItem {
         remoteImageKey = try container.decodeIfPresent(String.self, forKey: .remoteImageKey)
         remoteFileName = try container.decodeIfPresent(String.self, forKey: .remoteFileName)
         isSecret = try container.decodeIfPresent(Bool.self, forKey: .isSecret) ?? false
+        isSnippet = try container.decodeIfPresent(Bool.self, forKey: .isSnippet) ?? false
         searchHaystack = nil
     }
 
@@ -222,6 +232,7 @@ extension ClipItem {
         try container.encodeIfPresent(remoteImageKey, forKey: .remoteImageKey)
         try container.encodeIfPresent(remoteFileName, forKey: .remoteFileName)
         try container.encode(isSecret, forKey: .isSecret)
+        try container.encode(isSnippet, forKey: .isSnippet)
     }
 }
 
@@ -285,6 +296,17 @@ final class ClipStore {
     var secretDetectionEnabled: Bool {
         get { defaults.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "ClipKeepSecretDetection") }
+    }
+
+    // The name snippets' {myName} placeholder fills with
+    // (roadmap #8). Settings → General binds a text field
+    // to this key. Empty (the default) leaves {myName}
+    // literal at paste time, like an unanswered question —
+    // the user learns the setting exists from the snippet
+    // that didn't fill.
+    var snippetName: String {
+        get { defaults.string(forKey: "ClipKeepSnippetName") ?? "" }
+        set { defaults.set(newValue, forKey: "ClipKeepSnippetName") }
     }
 
     var boards: [String] {
@@ -1614,6 +1636,141 @@ func trimmedText(_ text: String) -> String {
     return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+// MARK: Snippets (roadmap #8, pure — covered by tests.swift)
+//
+// Placeholder substitution for clips marked as snippets.
+// The semantics deliberately match the mobile client's
+// Phase 1 engine (clipkeep-mobile src/lib/snippets.ts), so
+// a snippet written on one device resolves the same on the
+// other: a placeholder is {word} with word = [A-Za-z0-9_]+;
+// {date}, {time} and {clipboard} fill themselves (AUTO);
+// {myName} is AUTO here too, from the Settings → General
+// name (the phone still asks for it — it has no profile
+// name yet); every other name is ASKED, typed at paste
+// time. An asked placeholder with no value (missing or
+// empty) stays literal in the output, so a live preview
+// always shows what is still missing. The two format
+// functions are hand-rolled like the phone's, so the
+// strings are identical whatever the device's locale.
+
+private func isSnippetWordChar(_ c: Character) -> Bool {
+    guard c.unicodeScalars.count == 1, let v = c.unicodeScalars.first?.value else { return false }
+    return (v >= 65 && v <= 90) || (v >= 97 && v <= 122)   // A–Z, a–z
+        || (v >= 48 && v <= 57) || v == 95                 // 0–9, _
+}
+
+func snippetIsAutoPlaceholder(_ name: String) -> Bool {
+    name == "date" || name == "time" || name == "clipboard" || name == "myName"
+}
+
+/// A custom placeholder name the editor will insert: the
+/// same grammar the scanner recognises, non-empty.
+func snippetPlaceholderNameIsValid(_ name: String) -> Bool {
+    !name.isEmpty && name.allSatisfy(isSnippetWordChar)
+}
+
+/// One recognised placeholder: its name and the range it
+/// occupies (braces included). The scanner both public
+/// entry points share — a "{" starts a candidate, word
+/// characters follow, and only an immediate "}" closes
+/// it; anything else (empty braces, a space, a missing
+/// brace) is ordinary text and is never a placeholder.
+private func scanSnippetPlaceholders(_ text: String) -> [(name: String, range: Range<String.Index>)] {
+    var found: [(name: String, range: Range<String.Index>)] = []
+    var i = text.startIndex
+    while i < text.endIndex {
+        if text[i] == "{" {
+            var j = text.index(after: i)
+            var name = ""
+            while j < text.endIndex, isSnippetWordChar(text[j]) {
+                name.append(text[j])
+                j = text.index(after: j)
+            }
+            if !name.isEmpty, j < text.endIndex, text[j] == "}" {
+                found.append((name, i..<text.index(after: j)))
+                i = text.index(after: j)
+                continue
+            }
+        }
+        i = text.index(after: i)
+    }
+    return found
+}
+
+/// Placeholder names in order of first appearance,
+/// de-duplicated (the fill-in sheet asks each once).
+func snippetPlaceholders(_ text: String) -> [String] {
+    var names: [String] = []
+    for hit in scanSnippetPlaceholders(text) where !names.contains(hit.name) {
+        names.append(hit.name)
+    }
+    return names
+}
+
+/// The placeholders the user must supply a value for.
+func snippetAskedPlaceholders(_ text: String) -> [String] {
+    snippetPlaceholders(text).filter { !snippetIsAutoPlaceholder($0) }
+}
+
+/// "Dec 7, 2026" — hand-rolled, identical on every device.
+func formatSnippetDate(_ date: Date) -> String {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let c = Calendar.current.dateComponents([.month, .day, .year], from: date)
+    return "\(months[max(1, min(12, c.month ?? 1)) - 1]) \(c.day ?? 1), \(c.year ?? 1970)"
+}
+
+/// "4:22 PM" — 12-hour clock, no leading zero, minutes padded.
+func formatSnippetTime(_ date: Date) -> String {
+    let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+    let h24 = c.hour ?? 0
+    let suffix = h24 >= 12 ? "PM" : "AM"
+    let h = h24 % 12 == 0 ? 12 : h24 % 12
+    let m = c.minute ?? 0
+    return "\(h):\(m < 10 ? "0" : "")\(m) \(suffix)"
+}
+
+/// The AUTO values for one resolution, from the caller's
+/// reads (the pasteboard string is read BEFORE the paste
+/// writes over it). An empty name stays out of the map, so
+/// {myName} resolves literal — the same "no value yet"
+/// rule asked placeholders follow.
+func snippetAutoValues(clipboardText: String, myName: String, now: Date) -> [String: String] {
+    var values = ["date": formatSnippetDate(now),
+                  "time": formatSnippetTime(now),
+                  "clipboard": clipboardText]
+    if !myName.isEmpty { values["myName"] = myName }
+    return values
+}
+
+/// Produce the finished text. An asked value that is
+/// present and non-empty wins; an AUTO name resolves from
+/// `autos`; anything else — an asked placeholder with no
+/// value yet, an AUTO name the caller had no value for —
+/// stays literal, braces and all. All occurrences are
+/// replaced, and non-placeholder braces pass through
+/// untouched.
+func resolveSnippet(_ text: String, askedValues: [String: String],
+                    autos: [String: String]) -> String {
+    let hits = scanSnippetPlaceholders(text)
+    guard !hits.isEmpty else { return text }
+    var out = ""
+    var cursor = text.startIndex
+    for hit in hits {
+        out += text[cursor..<hit.range.lowerBound]
+        if let asked = askedValues[hit.name], !asked.isEmpty {
+            out += asked
+        } else if snippetIsAutoPlaceholder(hit.name), let auto = autos[hit.name] {
+            out += auto
+        } else {
+            out += text[hit.range]
+        }
+        cursor = hit.range.upperBound
+    }
+    out += text[cursor...]
+    return out
+}
+
 // MARK: - Auth (v2.18.0)
 //
 // The Cognito client skeleton for ClipKeep Cloud. Every
@@ -2406,6 +2563,8 @@ func panelOriginY(screenMinY: CGFloat, screenMaxY: CGFloat, visibleMinY: CGFloat
 ///   the auto-expire flag (the hint's wording). Both
 ///   are excluded for ordinary clips, so flipping them
 ///   never rebuilds a card they don't affect.
+/// - isSnippet — the header snippet mark and the menu's
+///   Mark/Unmark item.
 /// - sourceApp + sourceBundleID — the band palette key
 ///   (bundle ID, falling back to app name) and the
 ///   source-app badge icon (bundle ID).
@@ -2449,6 +2608,7 @@ func cardRenderKey(for item: ClipItem, badge: Int, revealed: Bool,
     parts.append(item.pinned ? "P" : "-")
     add(item.board)
     parts.append(item.isSecret ? "S" : "-")
+    parts.append(item.isSnippet ? "T" : "-")
     if item.isSecret {
         parts.append(revealed ? "R" : "M")
         parts.append(autoExpireEnabled ? "E" : "-")
@@ -3429,6 +3589,12 @@ struct SyncClipRecord: Codable, Equatable {
     var updatedAt: Double
     var pinned: Bool
     var board: String?
+    // Snippets (roadmap #8): the 17th contract key, added
+    // by the phone's Phase 1. Optional like rev — a record
+    // written before snippets omits it and decodes nil, and
+    // the synthesized encoder leaves it off the wire unless
+    // set, so only true ever travels.
+    var isSnippet: Bool? = nil
     var origin: SyncOrigin
     var deleted: Bool
     var rev: Int?
@@ -3558,6 +3724,7 @@ func syncRecord(from item: ClipItem, image: SyncImageRef?, fileSize: Int?,
         updatedAt: item.effectiveUpdatedAt,
         pinned: item.pinned,
         board: item.board,
+        isSnippet: item.isSnippet ? true : nil,
         origin: SyncOrigin(deviceId: item.originDevice ?? deviceID,
                            platform: item.originPlatform ?? "mac"),
         deleted: deleted,
@@ -3579,6 +3746,7 @@ func clipItem(from record: SyncClipRecord) -> ClipItem {
                         ocrText: record.ocrText, board: record.board,
                         contentHash: nil)
     item.linkTitle = record.linkTitle
+    item.isSnippet = record.isSnippet ?? false
     item.updatedAt = record.updatedAt
     item.originDevice = record.origin.deviceId
     item.originPlatform = record.origin.platform
@@ -3602,6 +3770,12 @@ func clipItem(from record: SyncClipRecord) -> ClipItem {
     // content re-uploaded. The gate is the same Detect
     // toggle the local flag points read.
     item.refreshSecretFlag(detectionEnabled: UserDefaults.standard.object(forKey: "ClipKeepSecretDetection") as? Bool ?? true)
+    // The snippet invariant (roadmap #8): a secret is
+    // never a snippet. A pre-detection build could have
+    // uploaded a marked clip whose text trips the
+    // detector here — the secret flag wins, the template
+    // flag goes.
+    if item.isSecret { item.isSnippet = false }
     return item
 }
 
@@ -4699,6 +4873,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var settingsClickCheckbox: NSButton?
     var settingsSecretDetectionCheckbox: NSButton?
     var settingsSecretAutoExpireCheckbox: NSButton?
+    var settingsNameField: NSTextField?
 
     // Card click behaviour: by default a single click
     // selects and a double-click pastes — copy plus a ⌘V
@@ -5857,6 +6032,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var pastePermissionPromptShown = false
 
     func pasteBack(_ item: ClipItem, fromStack: Bool = false) {
+        // Snippets (roadmap #8): a snippet pastes its
+        // RESOLVED text, never the raw template. With asked
+        // placeholders outstanding, the fill-in sheet runs
+        // first and its Paste button re-enters here with the
+        // finished copy; with none, resolution is silent.
+        // The resolved copy keeps the clip's id (the card
+        // flash and the paste machinery key off it) and
+        // drops the snippet flag, so the re-entry can't
+        // loop. A secret is never a snippet (the flag is
+        // cleared wherever a clip becomes one), so this
+        // path never meets the secret expiry below.
+        if item.isSnippet, let template = item.text {
+            let asked = snippetAskedPlaceholders(template)
+            if !asked.isEmpty {
+                presentSnippetFillIn(item, asked: asked)
+                return
+            }
+            var resolved = item
+            resolved.isSnippet = false
+            resolved.text = resolveSnippet(template, askedValues: [:], autos: snippetAutos())
+            pasteBack(resolved, fromStack: fromStack)
+            return
+        }
         writeToPasteboard(item)
         // v2.16.5: a paste is only "✓ Pasted" when the ⌘V
         // keystroke will actually be sent. macOS gates that
@@ -5969,6 +6167,142 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             flashMenuBar("✓ Copied")
             promptForPastePermission()
         }
+    }
+
+    // The AUTO values for a snippet resolution, read at
+    // paste time: the pasteboard string BEFORE this paste
+    // overwrites it, the Settings name, now.
+    func snippetAutos() -> [String: String] {
+        snippetAutoValues(clipboardText: NSPasteboard.general.string(forType: .string) ?? "",
+                          myName: store.snippetName, now: Date())
+    }
+
+    // The snippet fill-in sheet (roadmap #8): one field
+    // per asked placeholder, a live preview under them,
+    // Paste / Cancel. A small floating window in the
+    // Preview window's shape rather than a sheet on the
+    // borderless panel — the panel is a poor sheet parent
+    // (it orders itself out on any paste), and this window
+    // must survive until its own Paste lands. The autos
+    // are captured when the sheet opens: the clipboard
+    // value {clipboard} means is the one from that
+    // moment, not from whenever Paste is finally pressed.
+    var snippetSheetWindow: NSWindow?
+    var snippetSheetItemID: String?
+    var snippetSheetFields: [String: NSTextField] = [:]
+    var snippetSheetPreviewLabel: NSTextField?
+    var snippetSheetAutos: [String: String] = [:]
+
+    func presentSnippetFillIn(_ item: ClipItem, asked: [String]) {
+        snippetSheetAutos = snippetAutos()
+        snippetSheetItemID = item.id
+        snippetSheetFields = [:]
+        if snippetSheetWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.title = "Snippet"
+            window.appearance = NSAppearance(named: .aqua)
+            window.isReleasedWhenClosed = false
+            window.level = .floating   // above the panel, like Preview
+            snippetSheetWindow = window
+        }
+        guard let window = snippetSheetWindow else { return }
+        let content = NSView()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -14)
+        ])
+        func fullWidth(_ v: NSView) { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let headline = NSTextField(labelWithString: "Fill in the snippet")
+        headline.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        stack.addArrangedSubview(headline)
+        var firstField: NSTextField?
+        for name in asked {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            let label = NSTextField(labelWithString: "\(name):")
+            label.font = NSFont.systemFont(ofSize: 12)
+            label.widthAnchor.constraint(equalToConstant: 110).isActive = true
+            row.addArrangedSubview(label)
+            let field = NSTextField()
+            field.font = NSFont.systemFont(ofSize: 12.5)
+            field.widthAnchor.constraint(equalToConstant: 290).isActive = true
+            field.delegate = self
+            row.addArrangedSubview(field)
+            snippetSheetFields[name] = field
+            if firstField == nil { firstField = field }
+            stack.addArrangedSubview(row)
+            fullWidth(row)
+        }
+        let previewCaption = NSTextField(labelWithString: "Preview")
+        previewCaption.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        previewCaption.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(previewCaption)
+        let preview = NSTextField(wrappingLabelWithString: "")
+        preview.font = NSFont.systemFont(ofSize: 12)
+        preview.preferredMaxLayoutWidth = 420
+        snippetSheetPreviewLabel = preview
+        stack.addArrangedSubview(preview)
+        fullWidth(preview)
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(snippetSheetCancelClicked))
+        cancel.bezelStyle = .rounded
+        buttons.addArrangedSubview(cancel)
+        let paste = NSButton(title: "Paste", target: self, action: #selector(snippetSheetPasteClicked))
+        paste.bezelStyle = .rounded
+        paste.keyEquivalent = "\r"
+        buttons.addArrangedSubview(paste)
+        stack.addArrangedSubview(buttons)
+        window.contentView = content
+        updateSnippetSheetPreview()
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let firstField { window.makeFirstResponder(firstField) }
+    }
+
+    func snippetSheetValues() -> [String: String] {
+        var values: [String: String] = [:]
+        for (name, field) in snippetSheetFields { values[name] = field.stringValue }
+        return values
+    }
+
+    func updateSnippetSheetPreview() {
+        guard let id = snippetSheetItemID,
+              let item = store.items.first(where: { $0.id == id }),
+              let template = item.text else { return }
+        snippetSheetPreviewLabel?.stringValue = resolveSnippet(template, askedValues: snippetSheetValues(),
+                                                               autos: snippetSheetAutos)
+    }
+
+    @objc func snippetSheetPasteClicked() {
+        guard let id = snippetSheetItemID,
+              let item = store.items.first(where: { $0.id == id }),
+              let template = item.text else {
+            snippetSheetWindow?.orderOut(nil)
+            return
+        }
+        var resolved = item
+        resolved.isSnippet = false
+        resolved.text = resolveSnippet(template, askedValues: snippetSheetValues(), autos: snippetSheetAutos)
+        snippetSheetWindow?.orderOut(nil)
+        pasteBack(resolved)
+    }
+
+    @objc func snippetSheetCancelClicked() {
+        snippetSheetWindow?.orderOut(nil)
     }
 
     // If Accessibility is granted, press ⌘V in the app underneath
@@ -6545,6 +6879,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             note.font = NSFont.systemFont(ofSize: 11)
             note.textColor = .secondaryLabelColor
             stack.addArrangedSubview(note)
+            if item.isSnippet {
+                // Snippet editor (roadmap #8): insert a
+                // placeholder at the cursor. The four AUTO
+                // names are one click each; Custom… asks for
+                // a name and inserts it as an asked one.
+                let chips = NSStackView()
+                chips.orientation = .horizontal
+                chips.spacing = 6
+                for name in ["date", "time", "clipboard", "myName"] {
+                    let chip = NSButton(title: "{\(name)}", target: self, action: #selector(previewInsertPlaceholder(_:)))
+                    chip.bezelStyle = .rounded
+                    chip.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                    chip.identifier = NSUserInterfaceItemIdentifier(name)
+                    chips.addArrangedSubview(chip)
+                }
+                let custom = NSButton(title: "Custom…", target: self, action: #selector(previewInsertCustomPlaceholder(_:)))
+                custom.bezelStyle = .rounded
+                custom.font = NSFont.systemFont(ofSize: 11)
+                chips.addArrangedSubview(custom)
+                stack.addArrangedSubview(chips)
+                let chipNote = NSTextField(labelWithString: "Insert a placeholder at the cursor — {date}, {time}, {clipboard} and {myName} fill themselves when you paste; any other name asks.")
+                chipNote.font = NSFont.systemFont(ofSize: 11)
+                chipNote.textColor = .secondaryLabelColor
+                stack.addArrangedSubview(chipNote)
+            }
         }
 
         let buttons = NSStackView()
@@ -6610,6 +6969,41 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    // Insert text into the Preview editor at the cursor
+    // (roadmap #8), through the text view's own change
+    // path so undo sees an ordinary edit.
+    func insertIntoPreviewEditor(_ s: String) {
+        guard let tv = previewTextView else { return }
+        let range = tv.selectedRange()
+        if tv.shouldChangeText(in: range, replacementString: s) {
+            tv.replaceCharacters(in: range, with: s)
+            tv.didChangeText()
+        }
+        previewWindow?.makeFirstResponder(tv)
+    }
+
+    @objc func previewInsertPlaceholder(_ sender: NSButton) {
+        guard let name = sender.identifier?.rawValue else { return }
+        insertIntoPreviewEditor("{\(name)}")
+    }
+
+    @objc func previewInsertCustomPlaceholder(_ sender: NSButton) {
+        let alert = NSAlert()
+        alert.messageText = "Custom placeholder"
+        alert.informativeText = "Name it with letters, digits and underscores. You'll be asked for its value each time you paste this snippet."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "e.g. clientName"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Insert")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if snippetPlaceholderNameIsValid(name) {
+            insertIntoPreviewEditor("{\(name)}")
+        }
+    }
+
     @objc func previewSaveClicked() {
         guard let id = previewItemID, let textView = previewTextView,
               let idx = store.items.firstIndex(where: { $0.id == id }) else { return }
@@ -6626,6 +7020,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // new text can make the clip a secret, or stop it
         // being one — gated by the Detect toggle (round 2).
         store.items[idx].refreshSecretFlag(detectionEnabled: store.secretDetectionEnabled)
+        // The snippet invariant (roadmap #8): an edit that
+        // makes the clip a secret unmarks it — a secret is
+        // never a snippet.
+        if store.items[idx].isSecret { store.items[idx].isSnippet = false }
         let becameSecret = store.items[idx].isSecret && !wasSecret
         store.touch(id: id)
         if wasLink {
@@ -6733,6 +7131,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add("Preview / Edit…", #selector(menuPreview(_:)))
         menu.addItem(NSMenuItem.separator())
         add(item.pinned ? "Unpin" : "Pin", #selector(menuPin(_:)))
+        // Snippets (roadmap #8): text clips only — a link
+        // clip IS a text clip here, so it is covered — and
+        // never a secret: secrets don't sync, and a
+        // snippet's whole point is a template that travels
+        // and gets pasted, not a masked one-shot.
+        if item.kind == "text", !item.isSecret {
+            add(item.isSnippet ? "Unmark as Snippet" : "Mark as Snippet", #selector(menuSnippet(_:)))
+        }
         let boardItem = NSMenuItem(title: "Move to Board", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         let none = NSMenuItem(title: "No board", action: #selector(boardChosen(_:)), keyEquivalent: "")
@@ -6784,6 +7190,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     @objc func menuPasteText(_ sender: NSMenuItem) { if let i = item(for: sender), let ocr = i.ocrText { pasteText(ocr) } }
     @objc func menuPreview(_ sender: NSMenuItem) { if let i = item(for: sender) { openPreview(for: i) } }
     @objc func menuPin(_ sender: NSMenuItem) { if let i = item(for: sender) { togglePin(id: i.id) } }
+    @objc func menuSnippet(_ sender: NSMenuItem) { if let i = item(for: sender) { toggleSnippet(id: i.id) } }
     @objc func menuStack(_ sender: NSMenuItem) {
         if let f = item(for: sender), !stackIDs.contains(f.id) { stackIDs.append(f.id) }
         refreshList()
@@ -6801,6 +7208,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
             return a.createdAt > b.createdAt
         }
+        store.save()
+        noteSyncMutation(id)
+        refreshList()
+    }
+
+    // Mark/unmark a clip as a snippet (roadmap #8): the
+    // Pin pattern minus the re-sort — snippet-ness doesn't
+    // order the feed, it only filters (the board popup's
+    // Snippets view) and changes what Paste does. The
+    // guard refuses to MARK a secret (the menu doesn't
+    // offer it either); unmarking is always allowed. The
+    // invariant "a secret is never a snippet" is enforced
+    // where a clip can BECOME secret — edit save and the
+    // sync wire mapping clear the flag there — so this
+    // toggle never has to reason about it beyond the
+    // marking refusal.
+    func toggleSnippet(id: String) {
+        guard let idx = store.items.firstIndex(where: { $0.id == id }) else { return }
+        if store.items[idx].isSecret && !store.items[idx].isSnippet { return }
+        store.items[idx].isSnippet.toggle()
+        store.touch(id: id)
         store.save()
         noteSyncMutation(id)
         refreshList()
@@ -7530,6 +7958,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        // The snippet fill-in fields (roadmap #8) share
+        // this delegate for their live preview; divert them
+        // before the search-field path below, which would
+        // otherwise schedule a feed rebuild per keystroke
+        // typed into the sheet.
+        if let field = obj.object as? NSTextField,
+           snippetSheetFields.values.contains(field) {
+            updateSnippetSheetPreview()
+            return
+        }
         // Debounced (v2.18.1): refreshList is a full feed
         // rebuild, so typing rebuilt every card per
         // keystroke (delay finding F2). A burst of edits now
@@ -7540,6 +7978,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let work = DispatchWorkItem { [weak self] in self?.refreshList() }
         searchDebounce = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        // The Settings name field (roadmap #8) writes
+        // through when editing ends — Return, Tab, or a
+        // click elsewhere — the one save point every exit
+        // from the field passes. Every other field taking
+        // this delegate (search, the snippet sheet) is
+        // ignored here, as before.
+        if let field = obj.object as? NSTextField, field === settingsNameField {
+            store.snippetName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 
     @objc func filterChanged() {
@@ -8566,7 +9016,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     // MARK: Filtering + list rendering
 
-    // nil = all boards, "__pinned" = the pinned group, else a board name.
+    // nil = all boards, "__pinned" = the pinned group,
+    // "__snippets" = the marked templates, else a board name.
     var boardFilter: String? {
         guard let item = boardPopup?.selectedItem else { return nil }
         return item.representedObject as? String
@@ -8608,6 +9059,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let pinnedItem = NSMenuItem(title: "Pinned", action: nil, keyEquivalent: "")
         pinnedItem.representedObject = "__pinned"
         boardPopup.menu?.addItem(pinnedItem)
+        // Snippets (roadmap #8): the same sentinel pattern
+        // as Pinned — a pseudo-board the filter understands.
+        let snippetsItem = NSMenuItem(title: "Snippets", action: nil, keyEquivalent: "")
+        snippetsItem.representedObject = "__snippets"
+        boardPopup.menu?.addItem(snippetsItem)
         for name in names {
             let menuItem = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             menuItem.representedObject = name
@@ -8696,6 +9152,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             if let board {
                 if board == "__pinned" {
                     if !item.pinned { return false }
+                } else if board == "__snippets" {
+                    if !item.isSnippet { return false }
                 } else if item.board != board { return false }
             }
             if let app = appFilter, item.sourceApp != app { return false }
@@ -9655,6 +10113,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             ])
             lastInHeader = secretText.trailingAnchor
         }
+        if item.isSnippet {
+            // The snippet marker (roadmap #8): the same
+            // glyph + word shape as the secret marker, so
+            // the header's vocabulary stays consistent — a
+            // card says it is a template before you paste
+            // it and meet the fill-in sheet.
+            let braceMark = NSImageView()
+            if let img = NSImage(systemSymbolName: "curlybraces", accessibilityDescription: "Snippet") {
+                braceMark.image = img.withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+            }
+            braceMark.contentTintColor = onBand
+            braceMark.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(braceMark)
+            let snippetText = NSTextField(labelWithString: "Snippet")
+            snippetText.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            snippetText.textColor = onBand.withAlphaComponent(0.85)
+            snippetText.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(snippetText)
+            NSLayoutConstraint.activate([
+                braceMark.leadingAnchor.constraint(equalTo: lastInHeader, constant: 8),
+                braceMark.centerYAnchor.constraint(equalTo: typeText.centerYAnchor),
+                braceMark.widthAnchor.constraint(equalToConstant: 12),
+                braceMark.heightAnchor.constraint(equalToConstant: 12),
+                snippetText.leadingAnchor.constraint(equalTo: braceMark.trailingAnchor, constant: 3),
+                snippetText.centerYAnchor.constraint(equalTo: typeText.centerYAnchor)
+            ])
+            lastInHeader = snippetText.trailingAnchor
+        }
         var appBadgeLeading: NSLayoutXAxisAnchor? = nil
         if let icon = sourceAppIcon(for: item) {
             let badgeBox = NSView()
@@ -10573,6 +11060,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let secretExpire = NSButton(checkboxWithTitle: "Auto-expire secret clips", target: self, action: #selector(settingsSecretAutoExpireToggled(_:)))
         settingsSecretAutoExpireCheckbox = secretExpire
         g.addArrangedSubview(secretExpire)
+        // Snippets (roadmap #8): the name {myName} fills
+        // with. Written through by controlTextDidEndEditing
+        // (see the delegate methods) — no action wiring, so
+        // every exit from the field saves.
+        let snippetHeadline = NSTextField(labelWithString: "Snippets:")
+        snippetHeadline.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        g.addArrangedSubview(snippetHeadline)
+        let nameRow = NSStackView()
+        nameRow.orientation = .horizontal
+        nameRow.spacing = 8
+        nameRow.addArrangedSubview(NSTextField(labelWithString: "Your name:"))
+        let nameField = NSTextField()
+        nameField.placeholderString = "Fills the {myName} placeholder"
+        nameField.font = NSFont.systemFont(ofSize: 12.5)
+        nameField.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        nameField.delegate = self
+        settingsNameField = nameField
+        nameRow.addArrangedSubview(nameField)
+        g.addArrangedSubview(nameRow)
         let reset = NSButton(title: "Reset Panel Size", target: self, action: #selector(resetPanelSize))
         reset.bezelStyle = .rounded
         g.addArrangedSubview(reset)
@@ -10895,6 +11401,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         settingsClickCheckbox?.state = pasteOnSingleClick ? .on : .off
         settingsSecretDetectionCheckbox?.state = store.secretDetectionEnabled ? .on : .off
         settingsSecretAutoExpireCheckbox?.state = store.secretAutoExpireEnabled ? .on : .off
+        // Don't clobber an in-progress edit: the sync runs
+        // when the window becomes key, which is also the
+        // moment a half-typed name would be read.
+        if let nameField = settingsNameField, nameField.currentEditor() == nil {
+            nameField.stringValue = store.snippetName
+        }
         if let popup = settingsLimitPopup {
             for i in 0..<popup.numberOfItems where (popup.item(at: i)?.representedObject as? Int) == store.historyLimit {
                 popup.selectItem(at: i)
