@@ -1733,6 +1733,113 @@ struct ClipKeepTests {
         check("envelope: a valid empty envelope is not a failure",
               !ClipStore.historyDecodeFailedCompletely(Data("{\"schemaVersion\":2,\"clips\":[],\"tombstones\":[]}".utf8)))
 
+        // Snippets (roadmap #8): the placeholder engine and
+        // the isSnippet round trips — wire both ways, and
+        // local history persistence. The engine's semantics
+        // mirror the phone's Phase 1 (snippets.ts), so these
+        // pin the shared contract from the Mac side.
+        checkEqual("snippet: placeholders in first-appearance order, de-duplicated",
+                   snippetPlaceholders("{b} then {a} then {b}"), ["b", "a"])
+        checkEqual("snippet: asked excludes the four autos",
+                   snippetAskedPlaceholders("Hi {name}, {date} {time} {clipboard} {myName} and {client}"),
+                   ["name", "client"])
+        checkEqual("snippet: an asked value is substituted",
+                   resolveSnippet("Hi {name}!", askedValues: ["name": "Ada"], autos: [:]),
+                   "Hi Ada!")
+        checkEqual("snippet: a missing asked value stays literal",
+                   resolveSnippet("Hi {name}!", askedValues: [:], autos: [:]),
+                   "Hi {name}!")
+        checkEqual("snippet: an empty asked value stays literal",
+                   resolveSnippet("Hi {name}!", askedValues: ["name": ""], autos: [:]),
+                   "Hi {name}!")
+        checkEqual("snippet: autos resolve from the autos map",
+                   resolveSnippet("On {date} at {time}", askedValues: [:],
+                                  autos: ["date": "Dec 7, 2026", "time": "4:22 PM"]),
+                   "On Dec 7, 2026 at 4:22 PM")
+        checkEqual("snippet: every occurrence is replaced",
+                   resolveSnippet("{x} and {x}", askedValues: ["x": "v"], autos: [:]),
+                   "v and v")
+        checkEqual("snippet: non-placeholder braces pass through untouched",
+                   resolveSnippet("a {} b {not closed c {two words} d {end",
+                                  askedValues: ["two": "X"], autos: [:]),
+                   "a {} b {not closed c {two words} d {end")
+        checkEqual("snippet: clipboard + myName resolve as autos",
+                   resolveSnippet("— {myName}, clip: {clipboard}", askedValues: [:],
+                                  autos: ["myName": "Femi", "clipboard": "XYZ"]),
+                   "— Femi, clip: XYZ")
+        check("snippet: the auto set is exactly date/time/clipboard/myName",
+              snippetIsAutoPlaceholder("date") && snippetIsAutoPlaceholder("time")
+                  && snippetIsAutoPlaceholder("clipboard") && snippetIsAutoPlaceholder("myName")
+                  && !snippetIsAutoPlaceholder("name"))
+        check("snippet: custom names follow the word grammar",
+              snippetPlaceholderNameIsValid("clientName") && snippetPlaceholderNameIsValid("9lives")
+                  && !snippetPlaceholderNameIsValid("") && !snippetPlaceholderNameIsValid("two words")
+                  && !snippetPlaceholderNameIsValid("a-b"))
+        let snippetCal = Calendar.current
+        let fixedMoment = snippetCal.date(from: DateComponents(year: 2026, month: 12, day: 7,
+                                                               hour: 16, minute: 22))!
+        checkEqual("snippet: date format matches the phone's",
+                   formatSnippetDate(fixedMoment), "Dec 7, 2026")
+        checkEqual("snippet: time format matches the phone's",
+                   formatSnippetTime(fixedMoment), "4:22 PM")
+        checkEqual("snippet: midnight formats as 12 AM",
+                   formatSnippetTime(snippetCal.date(from: DateComponents(year: 2026, month: 12, day: 7,
+                                                                          hour: 0, minute: 5))!),
+                   "12:05 AM")
+        checkEqual("snippet: noon formats as 12 PM",
+                   formatSnippetTime(snippetCal.date(from: DateComponents(year: 2026, month: 12, day: 7,
+                                                                          hour: 12, minute: 0))!),
+                   "12:00 PM")
+        checkEqual("snippet: auto values compose date, time, clipboard and name",
+                   snippetAutoValues(clipboardText: "CB", myName: "Femi", now: fixedMoment),
+                   ["date": "Dec 7, 2026", "time": "4:22 PM", "clipboard": "CB", "myName": "Femi"])
+        check("snippet: an empty name stays out of the autos",
+              snippetAutoValues(clipboardText: "", myName: "", now: fixedMoment)["myName"] == nil)
+
+        var snippetClip = localClip()
+        snippetClip.isSnippet = true
+        let snippetRecord = syncRecord(from: snippetClip, image: nil, fileSize: nil,
+                                       deviceID: "this-mac", deleted: false)
+        check("snippet sync out: a marked clip carries isSnippet true",
+              snippetRecord.isSnippet == true)
+        check("snippet sync out: an unmarked clip carries nil",
+              outRecord.isSnippet == nil)
+        let snippetPushData = try! JSONEncoder().encode(SyncPushRequest(clips: [snippetRecord]))
+        let snippetPushObj = (try! JSONSerialization.jsonObject(with: snippetPushData)) as? [String: Any]
+        let snippetPushedClip = (snippetPushObj?["clips"] as? [[String: Any]])?.first
+        check("snippet wire: isSnippet true is encoded",
+              snippetPushedClip?["isSnippet"] as? Bool == true)
+        check("snippet wire: an unmarked clip omits the key",
+              pushedClip?["isSnippet"] == nil)
+        var snippetWire = wireRecord()
+        snippetWire.isSnippet = true
+        check("snippet sync in: a marked record lands marked",
+              clipItem(from: snippetWire).isSnippet)
+        let oldRecordJSON = """
+        {"schema":1,"id":"w9","kind":"text","text":"hi","createdAt":400,"updatedAt":500,\
+        "pinned":false,"origin":{"deviceId":"dev-b","platform":"mac"},"deleted":false}
+        """
+        let oldRecord = try! JSONDecoder().decode(SyncClipRecord.self, from: Data(oldRecordJSON.utf8))
+        check("snippet sync in: a record without the key decodes nil",
+              oldRecord.isSnippet == nil)
+        check("snippet sync in: a record without the key lands unmarked",
+              !clipItem(from: oldRecord).isSnippet)
+        let snippetBack = clipItem(from: snippetRecord)
+        check("snippet sync: the round trip preserves the flag and text",
+              snippetBack.isSnippet && snippetBack.text == "hello")
+        let snippetItemData = try! JSONEncoder().encode(snippetClip)
+        let snippetItemBack = try! JSONDecoder().decode(ClipItem.self, from: snippetItemData)
+        check("snippet history: the flag survives a local encode/decode",
+              snippetItemBack.isSnippet)
+        let oldItemJSON = """
+        {"id":"old1","kind":"text","text":"hi","createdAt":42,"pinned":false}
+        """
+        let oldItem = try! JSONDecoder().decode(ClipItem.self, from: Data(oldItemJSON.utf8))
+        check("snippet history: a file without the key decodes unmarked",
+              !oldItem.isSnippet)
+        check("render key: snippet toggle rebuilds",
+              keyVariant { $0.isSnippet = true } != baseKey)
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
