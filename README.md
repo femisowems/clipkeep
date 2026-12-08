@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="AppIcon-1024.png" width="160" alt="ClipKeep app icon — stacked cards in coral, teal and mustard">
+  <img src="logo-lockup.svg" width="290" alt="ClipKeep logo">
 </p>
 
 <h1 align="center">ClipKeep for Mac</h1>
