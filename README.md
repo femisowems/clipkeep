@@ -29,7 +29,7 @@ copy never leaves your Mac.
 
 ---
 
-![The ClipKeep panel in the Warm Tint theme](panel-warm.png)
+![What ClipKeep is — everything you copy, kept.](clipkeep-what-is.gif)
 
 *The panel in the Warm Tint theme — an illustration with placeholder
 clips from a developer's day (a code snippet, a pull-request link, a
