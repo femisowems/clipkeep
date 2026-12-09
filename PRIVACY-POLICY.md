@@ -5,8 +5,9 @@ corrections (P1–P4 from FULL-AUDIT-2026-11-29) applied Dec 3, 2026.
 PUBLISHED Dec 3, 2026 at
 https://femisowems.github.io/clipkeep/privacy.html (GitHub Pages,
 source docs/privacy.html on main) — that URL goes into the Google
-consent screen; when Femi builds the independent app website, the
-policy moves there and the consent screen URL is swapped.
+consent screen. MOVED Dec 9, 2026 to
+https://clipkeep.starterdev.com/privacy (the ClipKeep website,
+repo clipkeep-website); the old Pages URL now redirects there.
 Every statement below was checked against the deployed system; do
 not publish a claim the app doesn't keep.
 
