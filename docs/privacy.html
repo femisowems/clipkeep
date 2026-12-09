@@ -3,61 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ClipKeep — Privacy Policy</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg">
-<style>
-  body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
-         max-width: 44rem; margin: 2.5rem auto; padding: 0 1.25rem;
-         line-height: 1.6; color: #1c1c1e; }
-  h1 { font-size: 1.7rem; } h2 { font-size: 1.2rem; margin-top: 2rem; }
-  @media (prefers-color-scheme: dark) {
-    body { background: #161617; color: #e8e8e6; }
-  }
-</style>
+<title>ClipKeep — Privacy Policy (moved)</title>
+<meta http-equiv="refresh" content="0; url=https://clipkeep.starterdev.com/privacy">
+<link rel="canonical" href="https://clipkeep.starterdev.com/privacy">
 </head>
 <body>
-<h1>Privacy Policy for ClipKeep</h1>
-<p><em>Last updated: December 3, 2026</em></p>
-<p>ClipKeep is a clipboard manager for macOS, made by StarterDev (Femi Sowemimo). This policy explains what information ClipKeep handles, in plain language.</p>
-<h2>The short version</h2>
-<ul>
-<li>Used without an account, ClipKeep is <strong>local-only</strong>: we collect nothing, and no clip content is sent anywhere. (The app does make two kinds of network requests on its own — link previews and update checks — explained below; neither sends clip content to us.)</li>
-<li>Sync ("ClipKeep Cloud") is <strong>opt-in</strong>. If you create an account and turn sync on, the clips in your history — except clips detected as secrets, which never sync — are stored on our servers so your devices can share them. That is the only reason they are there.</li>
-<li>We do not sell your data, show ads, or use third-party analytics or tracking.</li>
-</ul>
-<h2>What stays on your Mac</h2>
-<p>Your clipboard history (text, links, images, file references, and colours you copy), your settings, and your boards live in the app's local storage on your Mac. Copies macOS marks as concealed or transient (for example, passwords copied from password managers), and copies apps mark as auto-generated, are never captured at all.</p>
-<h2>Network requests the app makes</h2>
-<p>Even without an account, ClipKeep makes two kinds of requests:</p>
-<ul>
-<li><strong>Link previews.</strong> When you copy a link, ClipKeep fetches that page — and its preview image — directly from the site you copied the link from, to show the page's title and image on the card. That site (and its image host) receives the request from your Mac, as if you had visited it. No clip content is sent to us.</li>
-<li><strong>Update checks.</strong> ClipKeep checks GitHub — which hosts the app's update feed and releases — to learn whether a newer version exists, and downloads updates from there.</li>
-</ul>
-<h2>If you use ClipKeep Cloud (accounts + sync)</h2>
-<p>Creating an account is optional. If you do:</p>
-<ul>
-<li><strong>Account information.</strong> Your email address and a user identifier, managed by Amazon Cognito. You sign in with Google or with a one-time code sent to your email — ClipKeep never sees or stores a password.</li>
-<li><strong>Synced clips.</strong> When sync is on, your clips sync as a whole — there is no per-clip selection, and turning sync on includes the history already in the app (clips detected as secrets are the one exception: they never sync). Each synced clip can include text, links, image files, the recognized text of image clips (OCR), file names and sizes (not file contents), colours, the name and bundle identifier of the app each clip was copied from, timestamps, and pin/board assignments — stored in Amazon DynamoDB and Amazon S3 in the United States (AWS us-east-1), under your account only.</li>
-<li><strong>Device identifier.</strong> A random identifier for each device you sign in on, used to order changes between your devices.</li>
-</ul>
-<p>Sync can be turned off at any time in Settings; the app then goes back to being local-only.</p>
-<h2>Deleting your data</h2>
-<ul>
-<li>Deleting a clip on any synced device deletes it everywhere; deletion markers are kept for 30 days so all your devices can learn of the deletion, then expire automatically.</li>
-<li><strong>Delete Account</strong> (in the app's account settings) deletes your account, every synced clip and image, and your user record from the live service. This cannot be undone. Copies held in AWS's automatic point-in-time recovery backups expire within 35 days. Your local history on your Mac is not touched — deleting it is up to you, in the app.</li>
-</ul>
-<h2>Who else is involved</h2>
-<ul>
-<li><strong>Amazon Web Services</strong> hosts the account system and synced data.</li>
-<li><strong>Google</strong> provides the optional Google sign-in; if you use it, Google shares your email address and name with the account system.</li>
-<li><strong>GitHub</strong> hosts the app's update feed and release downloads.</li>
-<li>We do not share your information with anyone else, except if required by law.</li>
-</ul>
-<h2>Children</h2>
-<p>ClipKeep is not directed at children under 13, and we do not knowingly collect their information.</p>
-<h2>Changes to this policy</h2>
-<p>If this policy changes materially, we will update the date above and note the change here before it takes effect.</p>
-<h2>Contact</h2>
-<p>Questions about this policy or your data: femi@starterdev.com</p>
+<h1>This page has moved</h1>
+<p>The ClipKeep privacy policy now lives at <a href="https://clipkeep.starterdev.com/privacy">clipkeep.starterdev.com/privacy</a>.</p>
 </body>
 </html>
