@@ -3,7 +3,7 @@
 Opened Fri Nov 27, 2026 at Femi's word: get ClipKeep production ready,
 with a separate development branch, ahead of online/social marketing.
 Ordered as approved — accounts/sync go-live first, then app hardening,
-then the marketing push. Source record: `~/workspace/clipkeep-backend/AWS-SETUP-NOTE.md` §6
+then the marketing push. Source record: the private backend setup note §6
 plus the ROADMAP.
 
 ## Branch workflow (from Nov 27, 2026)
@@ -74,9 +74,9 @@ plus the ROADMAP.
    UPDATE_COMPLETE; pool, table and bucket now all Retain in the
    deployed template; 2 accounts and ALLOW_USER_AUTH verified
    unchanged after).
-7. [x] **clipkeep-backend into a private GitHub repo** — DONE
-   Nov 27, 2026: github.com/femisowems/clipkeep-backend (private),
-   22 source files pushed (commit 520e9d9). `.env` stays local
+7. [x] **Backend into a private GitHub repo** — DONE
+   Nov 27, 2026: the backend source was pushed to a private repo,
+   22 source files (commit 520e9d9). `.env` stays local
    only — verified no secret values in anything pushed.
 8. [ ] **Management-account root password + MFA** — Femi's hands
    only (AWS console recommendation from activation day).

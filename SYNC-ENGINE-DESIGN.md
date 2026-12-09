@@ -2,7 +2,7 @@
 
 Scoped Fri Nov 27, 2026 against the deployed backend (PRODUCTION-READINESS.md
 item 1). The contract below is not aspirational — it is what the live API
-does today, read from `~/workspace/clipkeep-backend/lambda/` and proven
+does today, read from the private backend's Lambda code and proven
 end-to-end on Nov 25, 2026 (AWS-SETUP-NOTE.md §7). The Mac app signs in
 (v2.19.3/v2.19.4) but does not sync; cloud storage is provisioned and empty.
 
