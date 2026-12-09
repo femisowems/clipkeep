@@ -5353,17 +5353,61 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if panel.isVisible { togglePanel() }
         openPanel()
         probeStage("reopened")
-        // The film sequence runs first and calls the dump
-        // when it finishes; the timer is the backstop in
-        // case the film path stalls in the CI session.
+        // The settings-open probe runs next (see
+        // runSettingsProbe) and hands off to the film
+        // sequence, which calls the dump when it
+        // finishes; the timer is the backstop in case
+        // either path stalls in the CI session.
         // writeFeedProbeReport runs at most once either way.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.runFilmSequence()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.runSettingsProbe()
         }
         let timer = Timer(timeInterval: 30.0, repeats: false) { [weak self] _ in
             self?.writeFeedProbeReport()
         }
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // Settings-open probe (Dec 9, 2026): exercises the
+    // REAL showSettings() path in the clean room and
+    // records whether the window actually became
+    // visible, with a render of the window beside the
+    // panel stills. Born from Femi's v2.25.0 report that
+    // clicking Settings on his Mac showed no window at
+    // all: if the window appears here, the open path is
+    // sound in a clean environment and the fault lives
+    // in his Mac's state; if it doesn't, the bug
+    // reproduces in CI. Kept permanently, like the rest
+    // of the probe — this is exactly the "works on my
+    // machine" class of evidence the probe exists to
+    // settle.
+    var settingsProbeResult: String?
+
+    func runSettingsProbe() {
+        probeStage("settings-probe-open")
+        showSettings()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self = self else { return }
+            if let w = self.settingsWindow {
+                let f = w.frame
+                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue)"
+            } else {
+                self.settingsProbeResult = "settingsWindow is nil after showSettings()"
+            }
+            probeStage("settings-probe-checked")
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+            if let view = self.settingsWindow?.contentView, view.bounds.width > 0, view.bounds.height > 0,
+               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: dir.appendingPathComponent("settings-probe.png"))
+                }
+            }
+            self.settingsWindow?.orderOut(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.runFilmSequence()
+            }
+        }
     }
 
     func writeFeedProbeReport() {
@@ -5392,6 +5436,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         lines.append("panel visible: \(panel?.isVisible ?? false)")
         if let pf = panel?.frame {
             lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
+        }
+        if let settingsProbeResult {
+            lines.append("settings window: \(settingsProbeResult)")
+        } else {
+            lines.append("settings window: probe step did not run")
         }
         if let filmError {
             lines.append("film: failed — \(filmError)")
@@ -11170,12 +11219,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return label
     }
 
-    private func settingsDivider(in stack: NSStackView) -> NSView {
+    // Inserts the hairline under a section header straight
+    // into the stack and returns it (for custom spacing).
+    // The width constraint activates only AFTER the line is
+    // inside the stack's hierarchy: activating it against a
+    // not-yet-inserted view throws NSGenericException
+    // ("no common ancestor") — the v2.25.0 bug that killed
+    // buildSettingsWindow at the General tab's first divider
+    // and left Settings never opening (Dec 9, 2026).
+    @discardableResult
+    private func addSettingsDivider(to stack: NSStackView) -> NSView {
         let line = NSView()
         line.wantsLayer = true
         line.layer?.backgroundColor = NSColor.separatorColor.cgColor
         line.translatesAutoresizingMaskIntoConstraints = false
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        stack.addArrangedSubview(line)
         line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         return line
     }
@@ -11185,7 +11244,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // spacer between — the alignment the Refined Tabs
     // mockups draw, shared by the switch rows, the popup
     // rows and the Snippets name field.
-    private func settingsRow(label text: String, control: NSControl, in stack: NSStackView) -> NSView {
+    @discardableResult
+    private func addSettingsRow(label text: String, control: NSControl, to stack: NSStackView) -> NSView {
         let label = NSTextField(wrappingLabelWithString: text)
         label.font = NSFont.systemFont(ofSize: 12.5)
         label.preferredMaxLayoutWidth = 400
@@ -11196,6 +11256,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
+        // Insert before pinning the width — the same
+        // no-common-ancestor trap as the dividers.
+        stack.addArrangedSubview(row)
         row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         return row
     }
@@ -11295,26 +11358,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let captureHeader = settingsSectionHeader("Capture")
         g.addArrangedSubview(captureHeader)
         g.setCustomSpacing(4, after: captureHeader)
-        let captureDivider = settingsDivider(in: g)
-        g.addArrangedSubview(captureDivider)
+        let captureDivider = addSettingsDivider(to: g)
         g.setCustomSpacing(10, after: captureDivider)
         let pause = NSSwitch()
         pause.target = self
         pause.action = #selector(settingsPauseToggled(_:))
         settingsPauseSwitch = pause
-        g.addArrangedSubview(settingsRow(label: "Pause capture (stop recording new copies)", control: pause, in: g))
+        addSettingsRow(label: "Pause capture (stop recording new copies)", control: pause, to: g)
         let clickPref = NSSwitch()
         clickPref.target = self
         clickPref.action = #selector(settingsClickToggled(_:))
         settingsClickSwitch = clickPref
-        let clickRow = settingsRow(label: "Paste on single click (off = double-click pastes)", control: clickPref, in: g)
-        g.addArrangedSubview(clickRow)
+        let clickRow = addSettingsRow(label: "Paste on single click (off = double-click pastes)", control: clickPref, to: g)
         g.setCustomSpacing(22, after: clickRow)
         let historyHeader = settingsSectionHeader("History")
         g.addArrangedSubview(historyHeader)
         g.setCustomSpacing(4, after: historyHeader)
-        let historyDivider = settingsDivider(in: g)
-        g.addArrangedSubview(historyDivider)
+        let historyDivider = addSettingsDivider(to: g)
         g.setCustomSpacing(10, after: historyDivider)
         let limitPopup = NSPopUpButton()
         limitPopup.addItems(withTitles: ["200 clips", "500 clips", "1000 clips", "No limit"])
@@ -11324,7 +11384,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         limitPopup.target = self
         limitPopup.action = #selector(settingsLimitChanged(_:))
         settingsLimitPopup = limitPopup
-        g.addArrangedSubview(settingsRow(label: "History limit:", control: limitPopup, in: g))
+        addSettingsRow(label: "History limit:", control: limitPopup, to: g)
         // Keep-for period (v2.19.0): the time-based companion
         // to the history limit, same row shape and wiring.
         let retentionPopup = NSPopUpButton()
@@ -11335,7 +11395,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         retentionPopup.target = self
         retentionPopup.action = #selector(settingsRetentionChanged(_:))
         settingsRetentionPopup = retentionPopup
-        g.addArrangedSubview(settingsRow(label: "Keep clips for:", control: retentionPopup, in: g))
+        addSettingsRow(label: "Keep clips for:", control: retentionPopup, to: g)
         // Storage readout + one-off purge (v2.19.0): how much
         // history there is and what it costs on disk, kept
         // current by syncSettingsControls, and a button that
@@ -11357,20 +11417,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let secretHeader = settingsSectionHeader("Secret clips")
         g.addArrangedSubview(secretHeader)
         g.setCustomSpacing(4, after: secretHeader)
-        let secretDivider = settingsDivider(in: g)
-        g.addArrangedSubview(secretDivider)
+        let secretDivider = addSettingsDivider(to: g)
         g.setCustomSpacing(10, after: secretDivider)
         let secretDetect = NSSwitch()
         secretDetect.target = self
         secretDetect.action = #selector(settingsSecretDetectionToggled(_:))
         settingsSecretDetectionSwitch = secretDetect
-        g.addArrangedSubview(settingsRow(label: "Detect secret clips", control: secretDetect, in: g))
+        addSettingsRow(label: "Detect secret clips", control: secretDetect, to: g)
         let secretExpire = NSSwitch()
         secretExpire.target = self
         secretExpire.action = #selector(settingsSecretAutoExpireToggled(_:))
         settingsSecretAutoExpireSwitch = secretExpire
-        let expireRow = settingsRow(label: "Auto-expire secret clips", control: secretExpire, in: g)
-        g.addArrangedSubview(expireRow)
+        let expireRow = addSettingsRow(label: "Auto-expire secret clips", control: secretExpire, to: g)
         g.setCustomSpacing(22, after: expireRow)
         // Snippets (roadmap #8): the name {myName} fills
         // with. Written through by controlTextDidEndEditing
@@ -11379,8 +11437,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let snippetHeader = settingsSectionHeader("Snippets")
         g.addArrangedSubview(snippetHeader)
         g.setCustomSpacing(4, after: snippetHeader)
-        let snippetDivider = settingsDivider(in: g)
-        g.addArrangedSubview(snippetDivider)
+        let snippetDivider = addSettingsDivider(to: g)
         g.setCustomSpacing(10, after: snippetDivider)
         let nameField = NSTextField()
         nameField.placeholderString = "Fills the {myName} placeholder"
@@ -11388,8 +11445,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         nameField.widthAnchor.constraint(equalToConstant: 240).isActive = true
         nameField.delegate = self
         settingsNameField = nameField
-        let nameRow = settingsRow(label: "Your name:", control: nameField, in: g)
-        g.addArrangedSubview(nameRow)
+        let nameRow = addSettingsRow(label: "Your name:", control: nameField, to: g)
         g.setCustomSpacing(14, after: nameRow)
         let reset = NSButton(title: "Reset Panel Size", target: self, action: #selector(resetPanelSize))
         reset.bezelStyle = .rounded
@@ -11417,8 +11473,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let themeHeader = settingsSectionHeader("Panel theme")
         a.addArrangedSubview(themeHeader)
         a.setCustomSpacing(4, after: themeHeader)
-        let themeDivider = settingsDivider(in: a)
-        a.addArrangedSubview(themeDivider)
+        let themeDivider = addSettingsDivider(to: a)
         a.setCustomSpacing(10, after: themeDivider)
         // One tile per theme: a preview button (ringed in
         // teal when its theme is current — see
@@ -11459,8 +11514,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let iconHeader = settingsSectionHeader("Menu bar icon")
         a.addArrangedSubview(iconHeader)
         a.setCustomSpacing(4, after: iconHeader)
-        let iconDivider = settingsDivider(in: a)
-        a.addArrangedSubview(iconDivider)
+        let iconDivider = addSettingsDivider(to: a)
         a.setCustomSpacing(10, after: iconDivider)
         // The strip: a dark menu-bar bar holding the five
         // treatments at menu-bar size in the shared list's
@@ -11473,7 +11527,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         strip.wantsLayer = true
         strip.layer?.backgroundColor = NSColor(white: 0.10, alpha: 1).cgColor
         strip.layer?.cornerRadius = 9
-        strip.widthAnchor.constraint(equalTo: a.widthAnchor).isActive = true
         strip.heightAnchor.constraint(equalToConstant: 40).isActive = true
         let stripStack = NSStackView()
         stripStack.orientation = .horizontal
@@ -11512,6 +11565,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             stripStack.addArrangedSubview(b)
         }
         a.addArrangedSubview(strip)
+        // Width activates only once the strip is inside the
+        // tab stack's hierarchy (the same no-common-ancestor
+        // trap as the dividers — Dec 9, 2026).
+        strip.widthAnchor.constraint(equalTo: a.widthAnchor).isActive = true
         a.setCustomSpacing(16, after: strip)
         let rt = NSButton(checkboxWithTitle: "Reduce Transparency (solid panel background)", target: self, action: #selector(settingsRTToggled(_:)))
         settingsRTCheckbox = rt
@@ -11527,8 +11584,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let updatesHeader = settingsSectionHeader("Updates")
         u.addArrangedSubview(updatesHeader)
         u.setCustomSpacing(4, after: updatesHeader)
-        let updatesDivider = settingsDivider(in: u)
-        u.addArrangedSubview(updatesDivider)
+        let updatesDivider = addSettingsDivider(to: u)
         u.setCustomSpacing(10, after: updatesDivider)
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let versionLabel = NSTextField(labelWithString: "ClipKeep v\(version)")
@@ -11622,7 +11678,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let acctHeadline = NSTextField(labelWithString: "ClipKeep Account")
         acctHeadline.font = NSFont.boldSystemFont(ofSize: 13)
         acctOut.addArrangedSubview(acctHeadline)
-        acctOut.addArrangedSubview(settingsDivider(in: acctOut))
+        addSettingsDivider(to: acctOut)
         let acctExplainer = NSTextField(wrappingLabelWithString: "Sign in to sync your clipboard history across this Mac, Android, iOS and Web. Sensitive clips never sync — and signed out, ClipKeep stays fully local.")
         acctExplainer.font = NSFont.systemFont(ofSize: 12)
         acctExplainer.textColor = .secondaryLabelColor
@@ -11750,7 +11806,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         acctHeader.alignment = .centerY
         acctHeader.spacing = 10
         acctIn.addArrangedSubview(acctHeader)
-        acctIn.addArrangedSubview(settingsDivider(in: acctIn))
+        addSettingsDivider(to: acctIn)
         let acctSync = NSButton(checkboxWithTitle: "Sync history across devices", target: self, action: #selector(settingsSyncToggled(_:)))
         settingsSyncCheckbox = acctSync
         acctIn.addArrangedSubview(acctSync)
