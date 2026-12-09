@@ -4998,17 +4998,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var exclusionsWindow: NSWindow?
     var exclusionsStack: NSStackView?
     var settingsWindow: NSWindow?
-    var settingsPauseCheckbox: NSButton?
+    var settingsPauseSwitch: NSSwitch?
     var settingsLimitPopup: NSPopUpButton?
     var settingsRetentionPopup: NSPopUpButton?
     var settingsStorageLabel: NSTextField?
     var settingsPurgeButton: NSButton?
-    var settingsThemePopup: NSPopUpButton?
-    var settingsIconRadios: [NSButton] = []
+    var settingsThemeTiles: [NSButton] = []
+    var settingsIconButtons: [NSButton] = []
+    var settingsIconNameLabel: NSTextField?
     var settingsRTCheckbox: NSButton?
-    var settingsClickCheckbox: NSButton?
-    var settingsSecretDetectionCheckbox: NSButton?
-    var settingsSecretAutoExpireCheckbox: NSButton?
+    var settingsClickSwitch: NSSwitch?
+    var settingsSecretDetectionSwitch: NSSwitch?
+    var settingsSecretAutoExpireSwitch: NSSwitch?
     var settingsNameField: NSTextField?
 
     // Card click behaviour: by default a single click
@@ -11149,8 +11150,113 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         return stack
     }
 
+    // Refined Tabs redesign (Dec 8, 2026 — the adopted
+    // mockups in the Settings design Space): section headers
+    // with dividers, aligned label/control rows, NSSwitch
+    // toggles on General, and Appearance as a Visual Gallery
+    // (theme preview tiles + a menu-bar icon strip), with
+    // the Layered K teal as the window's accent. Presentation
+    // only — every control still calls the same action and
+    // writes the same key it did before the rebuild.
+    static let settingsTeal = NSColor(red: 0.220, green: 0.478, blue: 0.435, alpha: 1)
+
+    private func settingsSectionHeader(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.attributedStringValue = NSAttributedString(
+            string: title.uppercased(),
+            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                         .foregroundColor: Self.settingsTeal,
+                         .kern: 0.6])
+        return label
+    }
+
+    private func settingsDivider(in stack: NSStackView) -> NSView {
+        let line = NSView()
+        line.wantsLayer = true
+        line.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return line
+    }
+
+    // One full-width Settings row: the label in the leading
+    // column, the control in the trailing column, a flexible
+    // spacer between — the alignment the Refined Tabs
+    // mockups draw, shared by the switch rows, the popup
+    // rows and the Snippets name field.
+    private func settingsRow(label text: String, control: NSControl, in stack: NSStackView) -> NSView {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 12.5)
+        label.preferredMaxLayoutWidth = 400
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [label, spacer, control])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return row
+    }
+
+    // A miniature panel in a theme's own palette, for the
+    // Visual Gallery tiles: the tint composited over the
+    // base it meets on screen, a search field, and three
+    // clip cards carrying the accent — all drawn from the
+    // theme's stored colours, so a tile can never drift
+    // from the panel it previews.
+    private func themePreviewImage(for theme: PanelTheme) -> NSImage {
+        let size = NSSize(width: 104, height: 68)
+        return NSImage(size: size, flipped: true) { rect in
+            NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).addClip()
+            (theme.dark ? NSColor.black : NSColor.white).setFill()
+            rect.fill()
+            theme.tint.setFill()
+            rect.fill()
+            // Search field.
+            let field = NSBezierPath(roundedRect: NSRect(x: 8, y: 7, width: rect.width - 16, height: 13),
+                                     xRadius: 6.5, yRadius: 6.5)
+            theme.fieldBG.setFill()
+            field.fill()
+            theme.fieldBorder.setStroke()
+            field.lineWidth = 1
+            field.stroke()
+            theme.accent.setFill()
+            NSBezierPath(ovalIn: NSRect(x: rect.width - 17, y: 10.5, width: 6, height: 6)).fill()
+            // Three clip cards: accent bar over two text lines.
+            let cardW: CGFloat = 27
+            for i in 0..<3 {
+                let x = 8 + CGFloat(i) * (cardW + 3.5)
+                let card = NSBezierPath(roundedRect: NSRect(x: x, y: 28, width: cardW, height: 32),
+                                        xRadius: 4, yRadius: 4)
+                theme.cardBG.setFill()
+                card.fill()
+                theme.cardBorder.setStroke()
+                card.lineWidth = 1
+                card.stroke()
+                theme.accent.setFill()
+                NSRect(x: x + 4, y: 33, width: cardW - 8, height: 3).fill()
+                theme.iconTint.withAlphaComponent(0.45).setFill()
+                NSRect(x: x + 4, y: 41, width: cardW - 8, height: 2.5).fill()
+                NSRect(x: x + 4, y: 47, width: cardW - 12, height: 2.5).fill()
+            }
+            return true
+        }
+    }
+
+    // One menu-bar icon treatment at menu-bar size, for the
+    // Appearance strip: the same renderers the status item
+    // uses, asked for a specific style instead of the
+    // current one.
+    private func settingsMenuBarIconImage(forStyle id: String) -> NSImage? {
+        let size = NSSize(width: 18, height: 18)
+        return id == "glyph" ? glyphMenuBarImage(size: size)
+                             : logoMenuBarImage(style: id, size: size)
+    }
+
     private func buildSettingsWindow() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 540),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "ClipKeep Settings"
         window.isReleasedWhenClosed = false
@@ -11169,25 +11275,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // anywhere). Selecting that tab shrank the whole
         // window to a narrow black strip with every control
         // clipped. Min = max = the intended size, so no tab
-        // can resize the window.
-        window.contentMinSize = NSSize(width: 520, height: 380)
-        window.contentMaxSize = NSSize(width: 520, height: 380)
+        // can resize the window. (520×540 since the Refined
+        // Tabs rebuild — the sectioned General tab is taller
+        // than the old single column.)
+        window.contentMinSize = NSSize(width: 520, height: 540)
+        window.contentMaxSize = NSSize(width: 520, height: 540)
         let tabs = NSTabView()
         window.contentView = tabs
 
-        // General
+        // General — Refined Tabs sections (Capture,
+        // History, Secret clips, Snippets): the same
+        // controls in the same order with the same actions;
+        // the four checkboxes are NSSwitch toggles now, and
+        // every labelled control sits in an aligned row
+        // (label leading, control trailing).
         let general = NSView()
         let g = settingsStack(in: general)
-        let pause = NSButton(checkboxWithTitle: "Pause capture (stop recording new copies)", target: self, action: #selector(settingsPauseToggled(_:)))
-        settingsPauseCheckbox = pause
-        g.addArrangedSubview(pause)
-        let clickPref = NSButton(checkboxWithTitle: "Paste on single click (off = double-click pastes)", target: self, action: #selector(settingsClickToggled(_:)))
-        settingsClickCheckbox = clickPref
-        g.addArrangedSubview(clickPref)
-        let limitRow = NSStackView()
-        limitRow.orientation = .horizontal
-        limitRow.spacing = 8
-        limitRow.addArrangedSubview(NSTextField(labelWithString: "History limit:"))
+        g.spacing = 8
+        let captureHeader = settingsSectionHeader("Capture")
+        g.addArrangedSubview(captureHeader)
+        g.setCustomSpacing(4, after: captureHeader)
+        let captureDivider = settingsDivider(in: g)
+        g.addArrangedSubview(captureDivider)
+        g.setCustomSpacing(10, after: captureDivider)
+        let pause = NSSwitch()
+        pause.target = self
+        pause.action = #selector(settingsPauseToggled(_:))
+        settingsPauseSwitch = pause
+        g.addArrangedSubview(settingsRow(label: "Pause capture (stop recording new copies)", control: pause, in: g))
+        let clickPref = NSSwitch()
+        clickPref.target = self
+        clickPref.action = #selector(settingsClickToggled(_:))
+        settingsClickSwitch = clickPref
+        let clickRow = settingsRow(label: "Paste on single click (off = double-click pastes)", control: clickPref, in: g)
+        g.addArrangedSubview(clickRow)
+        g.setCustomSpacing(22, after: clickRow)
+        let historyHeader = settingsSectionHeader("History")
+        g.addArrangedSubview(historyHeader)
+        g.setCustomSpacing(4, after: historyHeader)
+        let historyDivider = settingsDivider(in: g)
+        g.addArrangedSubview(historyDivider)
+        g.setCustomSpacing(10, after: historyDivider)
         let limitPopup = NSPopUpButton()
         limitPopup.addItems(withTitles: ["200 clips", "500 clips", "1000 clips", "No limit"])
         for (i, value) in [200, 500, 1000, 0].enumerated() {
@@ -11196,14 +11324,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         limitPopup.target = self
         limitPopup.action = #selector(settingsLimitChanged(_:))
         settingsLimitPopup = limitPopup
-        limitRow.addArrangedSubview(limitPopup)
-        g.addArrangedSubview(limitRow)
+        g.addArrangedSubview(settingsRow(label: "History limit:", control: limitPopup, in: g))
         // Keep-for period (v2.19.0): the time-based companion
         // to the history limit, same row shape and wiring.
-        let retentionRow = NSStackView()
-        retentionRow.orientation = .horizontal
-        retentionRow.spacing = 8
-        retentionRow.addArrangedSubview(NSTextField(labelWithString: "Keep clips for:"))
         let retentionPopup = NSPopUpButton()
         retentionPopup.addItems(withTitles: ["Forever", "7 days", "30 days", "90 days", "180 days", "1 year"])
         for (i, value) in [0, 7, 30, 90, 180, 365].enumerated() {
@@ -11212,8 +11335,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         retentionPopup.target = self
         retentionPopup.action = #selector(settingsRetentionChanged(_:))
         settingsRetentionPopup = retentionPopup
-        retentionRow.addArrangedSubview(retentionPopup)
-        g.addArrangedSubview(retentionRow)
+        g.addArrangedSubview(settingsRow(label: "Keep clips for:", control: retentionPopup, in: g))
         // Storage readout + one-off purge (v2.19.0): how much
         // history there is and what it costs on disk, kept
         // current by syncSettingsControls, and a button that
@@ -11227,82 +11349,170 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         purge.bezelStyle = .rounded
         settingsPurgeButton = purge
         g.addArrangedSubview(purge)
+        g.setCustomSpacing(22, after: purge)
         // Secret clips (v2.20.0 round 2): the two toggles
         // the detector's plumbing reads — Detect gates the
         // flag points, Auto-expire gates the two expiry
         // paths. Neither toggle touches existing flags.
-        let secretHeadline = NSTextField(labelWithString: "Secret clips:")
-        secretHeadline.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        g.addArrangedSubview(secretHeadline)
-        let secretDetect = NSButton(checkboxWithTitle: "Detect secret clips", target: self, action: #selector(settingsSecretDetectionToggled(_:)))
-        settingsSecretDetectionCheckbox = secretDetect
-        g.addArrangedSubview(secretDetect)
-        let secretExpire = NSButton(checkboxWithTitle: "Auto-expire secret clips", target: self, action: #selector(settingsSecretAutoExpireToggled(_:)))
-        settingsSecretAutoExpireCheckbox = secretExpire
-        g.addArrangedSubview(secretExpire)
+        let secretHeader = settingsSectionHeader("Secret clips")
+        g.addArrangedSubview(secretHeader)
+        g.setCustomSpacing(4, after: secretHeader)
+        let secretDivider = settingsDivider(in: g)
+        g.addArrangedSubview(secretDivider)
+        g.setCustomSpacing(10, after: secretDivider)
+        let secretDetect = NSSwitch()
+        secretDetect.target = self
+        secretDetect.action = #selector(settingsSecretDetectionToggled(_:))
+        settingsSecretDetectionSwitch = secretDetect
+        g.addArrangedSubview(settingsRow(label: "Detect secret clips", control: secretDetect, in: g))
+        let secretExpire = NSSwitch()
+        secretExpire.target = self
+        secretExpire.action = #selector(settingsSecretAutoExpireToggled(_:))
+        settingsSecretAutoExpireSwitch = secretExpire
+        let expireRow = settingsRow(label: "Auto-expire secret clips", control: secretExpire, in: g)
+        g.addArrangedSubview(expireRow)
+        g.setCustomSpacing(22, after: expireRow)
         // Snippets (roadmap #8): the name {myName} fills
         // with. Written through by controlTextDidEndEditing
         // (see the delegate methods) — no action wiring, so
         // every exit from the field saves.
-        let snippetHeadline = NSTextField(labelWithString: "Snippets:")
-        snippetHeadline.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        g.addArrangedSubview(snippetHeadline)
-        let nameRow = NSStackView()
-        nameRow.orientation = .horizontal
-        nameRow.spacing = 8
-        nameRow.addArrangedSubview(NSTextField(labelWithString: "Your name:"))
+        let snippetHeader = settingsSectionHeader("Snippets")
+        g.addArrangedSubview(snippetHeader)
+        g.setCustomSpacing(4, after: snippetHeader)
+        let snippetDivider = settingsDivider(in: g)
+        g.addArrangedSubview(snippetDivider)
+        g.setCustomSpacing(10, after: snippetDivider)
         let nameField = NSTextField()
         nameField.placeholderString = "Fills the {myName} placeholder"
         nameField.font = NSFont.systemFont(ofSize: 12.5)
         nameField.widthAnchor.constraint(equalToConstant: 240).isActive = true
         nameField.delegate = self
         settingsNameField = nameField
-        nameRow.addArrangedSubview(nameField)
+        let nameRow = settingsRow(label: "Your name:", control: nameField, in: g)
         g.addArrangedSubview(nameRow)
+        g.setCustomSpacing(14, after: nameRow)
         let reset = NSButton(title: "Reset Panel Size", target: self, action: #selector(resetPanelSize))
         reset.bezelStyle = .rounded
-        g.addArrangedSubview(reset)
         let clear = NSButton(title: "Clear History", target: self, action: #selector(clearHistory))
         clear.bezelStyle = .rounded
-        g.addArrangedSubview(clear)
+        let generalButtons = NSStackView(views: [reset, clear])
+        generalButtons.orientation = .horizontal
+        generalButtons.spacing = 8
+        g.addArrangedSubview(generalButtons)
         let gItem = NSTabViewItem()
         gItem.label = "General"
         gItem.view = general
         tabs.addTabViewItem(gItem)
 
-        // Appearance
+        // Appearance — Visual Gallery (the adopted Dec 8
+        // mockup style): the theme is picked from live
+        // miniature panel previews and the menu-bar icon
+        // from a menu-bar strip, replacing the popup and
+        // radio pickers. Same actions and keys underneath —
+        // tile clicks route through themeChosen, strip
+        // clicks through menuBarIconChosen.
         let appearance = NSView()
         let a = settingsStack(in: appearance)
-        a.addArrangedSubview(NSTextField(labelWithString: "Panel theme:"))
-        let themePopup = NSPopUpButton()
-        themePopup.addItems(withTitles: panelThemes.map { $0.name })
-        for (i, theme) in panelThemes.enumerated() {
-            themePopup.item(at: i)?.representedObject = theme.id
+        a.spacing = 8
+        let themeHeader = settingsSectionHeader("Panel theme")
+        a.addArrangedSubview(themeHeader)
+        a.setCustomSpacing(4, after: themeHeader)
+        let themeDivider = settingsDivider(in: a)
+        a.addArrangedSubview(themeDivider)
+        a.setCustomSpacing(10, after: themeDivider)
+        // One tile per theme: a preview button (ringed in
+        // teal when its theme is current — see
+        // refreshSettingsThemeTiles) over the theme's name.
+        let tilesRow = NSStackView()
+        tilesRow.orientation = .horizontal
+        tilesRow.alignment = .top
+        tilesRow.spacing = 12
+        settingsThemeTiles = []
+        for theme in panelThemes {
+            let tile = NSStackView()
+            tile.orientation = .vertical
+            tile.alignment = .centerX
+            tile.spacing = 5
+            let button = NSButton()
+            button.image = themePreviewImage(for: theme)
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 8
+            button.layer?.borderWidth = 1
+            button.layer?.borderColor = NSColor.separatorColor.cgColor
+            button.identifier = NSUserInterfaceItemIdentifier(theme.id)
+            button.target = self
+            button.action = #selector(settingsThemeTileClicked(_:))
+            button.toolTip = theme.name
+            settingsThemeTiles.append(button)
+            tile.addArrangedSubview(button)
+            let name = NSTextField(labelWithString: theme.name)
+            name.font = NSFont.systemFont(ofSize: 11)
+            name.alignment = .center
+            tile.addArrangedSubview(name)
+            tilesRow.addArrangedSubview(tile)
         }
-        themePopup.target = self
-        themePopup.action = #selector(settingsThemeChanged(_:))
-        settingsThemePopup = themePopup
-        a.addArrangedSubview(themePopup)
-        a.addArrangedSubview(NSTextField(labelWithString: "Menu bar icon:"))
-        // Radio buttons instead of a popup (v2.16.2, at Femi's
-        // request — with a dropdown the other treatments stayed
-        // hidden; as radios all five stay visible, so the current
-        // choice reads at a glance). The same five treatments as
-        // ••• → Menu Bar Icon, from the one shared list (unified
-        // in v2.16.0; the Settings control itself arrived in
-        // v2.15.7 as a popup).
-        let iconRadioStack = NSStackView()
-        iconRadioStack.orientation = .vertical
-        iconRadioStack.alignment = .leading
-        iconRadioStack.spacing = 6
-        settingsIconRadios = []
+        a.addArrangedSubview(tilesRow)
+        a.setCustomSpacing(22, after: tilesRow)
+        let iconHeader = settingsSectionHeader("Menu bar icon")
+        a.addArrangedSubview(iconHeader)
+        a.setCustomSpacing(4, after: iconHeader)
+        let iconDivider = settingsDivider(in: a)
+        a.addArrangedSubview(iconDivider)
+        a.setCustomSpacing(10, after: iconDivider)
+        // The strip: a dark menu-bar bar holding the five
+        // treatments at menu-bar size in the shared list's
+        // order, the current one's name at the left and a
+        // teal backdrop on the selected icon (see
+        // refreshSettingsIconStrip). The same five
+        // treatments as ••• → Menu Bar Icon, from the one
+        // shared list (unified in v2.16.0).
+        let strip = NSView()
+        strip.wantsLayer = true
+        strip.layer?.backgroundColor = NSColor(white: 0.10, alpha: 1).cgColor
+        strip.layer?.cornerRadius = 9
+        strip.widthAnchor.constraint(equalTo: a.widthAnchor).isActive = true
+        strip.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        let stripStack = NSStackView()
+        stripStack.orientation = .horizontal
+        stripStack.alignment = .centerY
+        stripStack.spacing = 4
+        stripStack.translatesAutoresizingMaskIntoConstraints = false
+        strip.addSubview(stripStack)
+        NSLayoutConstraint.activate([
+            stripStack.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 12),
+            stripStack.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -12),
+            stripStack.centerYAnchor.constraint(equalTo: strip.centerYAnchor)
+        ])
+        let iconName = NSTextField(labelWithString: "")
+        iconName.font = NSFont.systemFont(ofSize: 12)
+        iconName.textColor = .white
+        iconName.widthAnchor.constraint(equalToConstant: 168).isActive = true
+        settingsIconNameLabel = iconName
+        stripStack.addArrangedSubview(iconName)
+        settingsIconButtons = []
         for style in Self.menuBarIconStyles {
-            let rb = NSButton(radioButtonWithTitle: style.title, target: self, action: #selector(settingsIconRadioChanged(_:)))
-            rb.identifier = NSUserInterfaceItemIdentifier(style.id)
-            settingsIconRadios.append(rb)
-            iconRadioStack.addArrangedSubview(rb)
+            let b = NSButton()
+            b.image = settingsMenuBarIconImage(forStyle: style.id)
+            b.imagePosition = .imageOnly
+            b.imageScaling = .scaleNone
+            b.isBordered = false
+            b.wantsLayer = true
+            b.layer?.cornerRadius = 6
+            b.contentTintColor = .white
+            b.identifier = NSUserInterfaceItemIdentifier(style.id)
+            b.target = self
+            b.action = #selector(settingsIconStripClicked(_:))
+            b.toolTip = style.title
+            b.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            settingsIconButtons.append(b)
+            stripStack.addArrangedSubview(b)
         }
-        a.addArrangedSubview(iconRadioStack)
+        a.addArrangedSubview(strip)
+        a.setCustomSpacing(16, after: strip)
         let rt = NSButton(checkboxWithTitle: "Reduce Transparency (solid panel background)", target: self, action: #selector(settingsRTToggled(_:)))
         settingsRTCheckbox = rt
         a.addArrangedSubview(rt)
@@ -11314,6 +11524,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // Updates
         let updates = NSView()
         let u = settingsStack(in: updates)
+        let updatesHeader = settingsSectionHeader("Updates")
+        u.addArrangedSubview(updatesHeader)
+        u.setCustomSpacing(4, after: updatesHeader)
+        let updatesDivider = settingsDivider(in: u)
+        u.addArrangedSubview(updatesDivider)
+        u.setCustomSpacing(10, after: updatesDivider)
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let versionLabel = NSTextField(labelWithString: "ClipKeep v\(version)")
         versionLabel.font = NSFont.boldSystemFont(ofSize: 13)
@@ -11371,19 +11587,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         eNote.translatesAutoresizingMaskIntoConstraints = false
         excluded.addSubview(eNote)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: excluded.topAnchor, constant: 10),
-            scroll.leadingAnchor.constraint(equalTo: excluded.leadingAnchor, constant: 10),
-            scroll.trailingAnchor.constraint(equalTo: excluded.trailingAnchor, constant: -10),
+            scroll.topAnchor.constraint(equalTo: excluded.topAnchor, constant: 16),
+            scroll.leadingAnchor.constraint(equalTo: excluded.leadingAnchor, constant: 16),
+            scroll.trailingAnchor.constraint(equalTo: excluded.trailingAnchor, constant: -16),
             scroll.bottomAnchor.constraint(equalTo: addButton.topAnchor, constant: -8),
             // Floors so this tab's fitting size can never
             // collapse (see the window pin in buildSettingsWindow).
             scroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 440),
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
-            addButton.leadingAnchor.constraint(equalTo: excluded.leadingAnchor, constant: 10),
-            addButton.bottomAnchor.constraint(equalTo: excluded.bottomAnchor, constant: -10),
+            addButton.leadingAnchor.constraint(equalTo: excluded.leadingAnchor, constant: 16),
+            addButton.bottomAnchor.constraint(equalTo: excluded.bottomAnchor, constant: -16),
             eNote.leadingAnchor.constraint(equalTo: addButton.trailingAnchor, constant: 10),
             eNote.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
-            eNote.trailingAnchor.constraint(lessThanOrEqualTo: excluded.trailingAnchor, constant: -10)
+            eNote.trailingAnchor.constraint(lessThanOrEqualTo: excluded.trailingAnchor, constant: -16)
         ])
         settingsExclusionsStack = eStack
         let eItem = NSTabViewItem()
@@ -11406,6 +11622,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let acctHeadline = NSTextField(labelWithString: "ClipKeep Account")
         acctHeadline.font = NSFont.boldSystemFont(ofSize: 13)
         acctOut.addArrangedSubview(acctHeadline)
+        acctOut.addArrangedSubview(settingsDivider(in: acctOut))
         let acctExplainer = NSTextField(wrappingLabelWithString: "Sign in to sync your clipboard history across this Mac, Android, iOS and Web. Sensitive clips never sync — and signed out, ClipKeep stays fully local.")
         acctExplainer.font = NSFont.systemFont(ofSize: 12)
         acctExplainer.textColor = .secondaryLabelColor
@@ -11533,6 +11750,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         acctHeader.alignment = .centerY
         acctHeader.spacing = 10
         acctIn.addArrangedSubview(acctHeader)
+        acctIn.addArrangedSubview(settingsDivider(in: acctIn))
         let acctSync = NSButton(checkboxWithTitle: "Sync history across devices", target: self, action: #selector(settingsSyncToggled(_:)))
         settingsSyncCheckbox = acctSync
         acctIn.addArrangedSubview(acctSync)
@@ -11577,10 +11795,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     func syncSettingsControls() {
-        settingsPauseCheckbox?.state = capturePaused ? .on : .off
-        settingsClickCheckbox?.state = pasteOnSingleClick ? .on : .off
-        settingsSecretDetectionCheckbox?.state = store.secretDetectionEnabled ? .on : .off
-        settingsSecretAutoExpireCheckbox?.state = store.secretAutoExpireEnabled ? .on : .off
+        settingsPauseSwitch?.state = capturePaused ? .on : .off
+        settingsClickSwitch?.state = pasteOnSingleClick ? .on : .off
+        settingsSecretDetectionSwitch?.state = store.secretDetectionEnabled ? .on : .off
+        settingsSecretAutoExpireSwitch?.state = store.secretAutoExpireEnabled ? .on : .off
         // Don't clobber an in-progress edit: the sync runs
         // when the window becomes key, which is also the
         // moment a half-typed name would be read.
@@ -11601,18 +11819,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             label.stringValue = storageSummaryText()
         }
         refreshPurgeButton()
-        if let popup = settingsThemePopup {
-            for i in 0..<popup.numberOfItems where (popup.item(at: i)?.representedObject as? String) == currentTheme.id {
-                popup.selectItem(at: i)
-            }
-        }
-        for rb in settingsIconRadios {
-            rb.state = rb.identifier?.rawValue == menuBarIconStyle ? .on : .off
-        }
+        refreshSettingsThemeTiles()
+        refreshSettingsIconStrip()
         settingsRTCheckbox?.state = UserDefaults.standard.bool(forKey: "ClipKeepReduceTransparency") ? .on : .off
         refreshSettingsUpdateStatus()
         refreshSettingsExclusionsList()
         refreshSettingsAccount()
+    }
+
+    // Selection states for the Visual Gallery controls,
+    // refreshed from the same sources of truth the old
+    // popup/radios read (currentTheme / menuBarIconStyle),
+    // so a change made from a menu shows here on the next
+    // sync (showSettings / windowDidBecomeKey).
+    private func refreshSettingsThemeTiles() {
+        for button in settingsThemeTiles {
+            let selected = button.identifier?.rawValue == currentTheme.id
+            button.layer?.borderColor = (selected ? Self.settingsTeal : NSColor.separatorColor).cgColor
+            button.layer?.borderWidth = selected ? 2 : 1
+        }
+    }
+
+    private func refreshSettingsIconStrip() {
+        let current = menuBarIconStyle
+        for button in settingsIconButtons {
+            let selected = button.identifier?.rawValue == current
+            button.layer?.backgroundColor = selected
+                ? Self.settingsTeal.withAlphaComponent(0.35).cgColor
+                : NSColor.clear.cgColor
+            button.layer?.borderColor = selected ? Self.settingsTeal.cgColor : NSColor.clear.cgColor
+            button.layer?.borderWidth = selected ? 1 : 0
+        }
+        settingsIconNameLabel?.stringValue =
+            Self.menuBarIconStyles.first(where: { $0.id == current })?.title ?? ""
     }
 
     // The Account tab mirrors the one AuthManager (v2.18.0):
@@ -11711,7 +11950,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
     }
 
-    @objc func settingsPauseToggled(_ sender: NSButton) {
+    @objc func settingsPauseToggled(_ sender: NSSwitch) {
         if (sender.state == .on) != capturePaused { togglePause() }
         sender.state = capturePaused ? .on : .off
     }
@@ -11764,15 +12003,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
     }
 
-    @objc func settingsThemeChanged(_ sender: NSPopUpButton) {
-        if let mi = sender.selectedItem { themeChosen(mi) }
+    // Visual Gallery actions: a tile or strip click routes
+    // through the very handlers the old popup and the •••
+    // menu use — the fabricated menu item carries the id in
+    // representedObject, exactly as theirs do — so applying
+    // a theme or an icon can never drift between surfaces.
+    @objc func settingsThemeTileClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        let item = NSMenuItem()
+        item.representedObject = id
+        themeChosen(item)
+        refreshSettingsThemeTiles()
     }
 
-    @objc func settingsIconRadioChanged(_ sender: NSButton) {
+    @objc func settingsIconStripClicked(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        for rb in settingsIconRadios { rb.state = rb == sender ? .on : .off }
-        UserDefaults.standard.set(id, forKey: "ClipKeepMenuBarIcon")
-        refreshStatusItem()
+        let item = NSMenuItem()
+        item.representedObject = id
+        menuBarIconChosen(item)
+        refreshSettingsIconStrip()
     }
 
     @objc func settingsRTToggled(_ sender: NSButton) {
@@ -11781,7 +12030,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         sender.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
     }
 
-    @objc func settingsClickToggled(_ sender: NSButton) {
+    @objc func settingsClickToggled(_ sender: NSSwitch) {
         UserDefaults.standard.set(sender.state == .on, forKey: "ClipKeepPasteOnSingleClick")
     }
 
@@ -11790,11 +12039,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // exactly like the other General controls. Flipping
     // Detect changes only future flag evaluations —
     // existing flags are untouched either way.
-    @objc func settingsSecretDetectionToggled(_ sender: NSButton) {
+    @objc func settingsSecretDetectionToggled(_ sender: NSSwitch) {
         store.secretDetectionEnabled = sender.state == .on
     }
 
-    @objc func settingsSecretAutoExpireToggled(_ sender: NSButton) {
+    @objc func settingsSecretAutoExpireToggled(_ sender: NSSwitch) {
         store.secretAutoExpireEnabled = sender.state == .on
     }
 
