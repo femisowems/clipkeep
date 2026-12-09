@@ -4,7 +4,7 @@
 
 <h1 align="center">ClipKeep for Mac</h1>
 
-<p align="center"><strong>Everything you copy, kept — privately, on your Mac.</strong></p>
+<p align="center"><strong>Everything you copy, kept.</strong></p>
 
 <p align="center">
   <a href="https://github.com/femisowems/clipkeep/actions/workflows/build.yml"><img src="https://github.com/femisowems/clipkeep/actions/workflows/build.yml/badge.svg" alt="Build status"></a>
