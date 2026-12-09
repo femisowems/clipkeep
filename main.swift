@@ -17,6 +17,7 @@ import CoreImage
 import AuthenticationServices
 import Security
 import AVFoundation
+import os // DIAG-SETTINGS (temporary — remove after diagnosis)
 
 // MARK: - Model
 
@@ -2853,6 +2854,51 @@ func probeStage(_ name: String) {
     }
 }
 
+// DIAG-SETTINGS (temporary — remove after diagnosis)
+// Diagnostic logging for the v2.25.0 bug hunt (Dec 8,
+// 2026): on Femi's Mac, clicking Settings registers in
+// both menus but no window ever appears, and the app
+// stays alive. These helpers append timestamped lines
+// to ~/Library/Logs/ClipKeep/settings-open.log and
+// mirror them to the unified log (category
+// DIAG-SETTINGS), so one reproduction shows exactly
+// how far showSettings gets and what the window's
+// state is at each step. Remove with the rest of the
+// DIAG-SETTINGS instrumentation once diagnosed.
+let diagSettingsOSLogger = Logger(subsystem: "io.starterdev.clipkeep", category: "DIAG-SETTINGS") // DIAG-SETTINGS (temporary — remove after diagnosis)
+var diagSettingsHeaderWritten = false // DIAG-SETTINGS (temporary — remove after diagnosis)
+
+// DIAG-SETTINGS (temporary — remove after diagnosis)
+func diagSettings(_ message: String) {
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    diagSettingsOSLogger.notice("\(message, privacy: .public)")
+    var text = ""
+    if !diagSettingsHeaderWritten {
+        diagSettingsHeaderWritten = true
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let osv = ProcessInfo.processInfo.operatingSystemVersion
+        text += "\(stamp) === settings-open diagnostics — ClipKeep \(version), macOS \(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion) ===\n"
+    }
+    text += "\(stamp) \(message)\n"
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ClipKeep")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("settings-open.log")
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile()
+        handle.write(Data(text.utf8))
+        try? handle.close()
+    } else {
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// DIAG-SETTINGS (temporary — remove after diagnosis)
+func diagSettingsWindowState(_ window: NSWindow?) -> String {
+    guard let window else { return "window=nil" }
+    let f = window.frame
+    return "isVisible=\(window.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) screen=\(window.screen?.localizedName ?? "nil") occlusion=\(window.occlusionState.rawValue) isKey=\(window.isKeyWindow)"
+}
+
 /// Which pasteboard representation an image copy is captured
 /// from (perf audit F2, Nov 27, 2026): the already-encoded
 /// bytes, exactly as offered — PNG first (lossless, and what
@@ -5353,17 +5399,61 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         if panel.isVisible { togglePanel() }
         openPanel()
         probeStage("reopened")
-        // The film sequence runs first and calls the dump
-        // when it finishes; the timer is the backstop in
-        // case the film path stalls in the CI session.
+        // The settings-open probe runs next (see
+        // runSettingsProbe) and hands off to the film
+        // sequence, which calls the dump when it
+        // finishes; the timer is the backstop in case
+        // either path stalls in the CI session.
         // writeFeedProbeReport runs at most once either way.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.runFilmSequence()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.runSettingsProbe()
         }
         let timer = Timer(timeInterval: 30.0, repeats: false) { [weak self] _ in
             self?.writeFeedProbeReport()
         }
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // Settings-open probe (Dec 9, 2026): exercises the
+    // REAL showSettings() path in the clean room and
+    // records whether the window actually became
+    // visible, with a render of the window beside the
+    // panel stills. Born from Femi's v2.25.0 report that
+    // clicking Settings on his Mac showed no window at
+    // all: if the window appears here, the open path is
+    // sound in a clean environment and the fault lives
+    // in his Mac's state; if it doesn't, the bug
+    // reproduces in CI. Kept permanently, like the rest
+    // of the probe — this is exactly the "works on my
+    // machine" class of evidence the probe exists to
+    // settle.
+    var settingsProbeResult: String?
+
+    func runSettingsProbe() {
+        probeStage("settings-probe-open")
+        showSettings()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self = self else { return }
+            if let w = self.settingsWindow {
+                let f = w.frame
+                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue)"
+            } else {
+                self.settingsProbeResult = "settingsWindow is nil after showSettings()"
+            }
+            probeStage("settings-probe-checked")
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("clipkeep-probe")
+            if let view = self.settingsWindow?.contentView, view.bounds.width > 0, view.bounds.height > 0,
+               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: dir.appendingPathComponent("settings-probe.png"))
+                }
+            }
+            self.settingsWindow?.orderOut(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.runFilmSequence()
+            }
+        }
     }
 
     func writeFeedProbeReport() {
@@ -5392,6 +5482,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         lines.append("panel visible: \(panel?.isVisible ?? false)")
         if let pf = panel?.frame {
             lines.append("panel frame: (\(Int(pf.origin.x)),\(Int(pf.origin.y))) \(Int(pf.size.width))x\(Int(pf.size.height))")
+        }
+        if let settingsProbeResult {
+            lines.append("settings window: \(settingsProbeResult)")
+        } else {
+            lines.append("settings window: probe step did not run")
         }
         if let filmError {
             lines.append("film: failed — \(filmError)")
@@ -8129,6 +8224,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // Excluded Apps) takes key, or while a modal alert is up:
     // those are part of using the panel, not leaving it.
     func windowDidResignKey(_ notification: Notification) {
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        if let w = notification.object as? NSWindow, w === settingsWindow {
+            diagSettings("windowDidResignKey (settings window): \(diagSettingsWindowState(w))")
+        }
         guard let w = notification.object as? NSWindow, w === panel, panel.isVisible else { return }
         if NSApp.modalWindow != nil { return }
         if let key = NSApp.keyWindow, (key === previewWindow || key === exclusionsWindow || key === settingsWindow) { return }
@@ -11107,11 +11206,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // Settings, which Femi approved Nov 15. Fixed size, not
     // persisted — same trade-off as the other auxiliary windows.
     @objc func showSettings() {
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("showSettings entry: \(diagSettingsWindowState(settingsWindow))")
         if settingsWindow == nil { buildSettingsWindow() }
         syncSettingsControls()
         settingsWindow?.center()
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("showSettings after center: \(diagSettingsWindowState(settingsWindow))")
         settingsWindow?.makeKeyAndOrderFront(nil)
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("showSettings after makeKeyAndOrderFront: \(diagSettingsWindowState(settingsWindow)) appActive=\(NSApp.isActive)")
         NSApp.activate(ignoringOtherApps: true)
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("showSettings after activate: \(diagSettingsWindowState(settingsWindow)) appActive=\(NSApp.isActive)")
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        let diagWindow = settingsWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            diagSettings("showSettings +0.6s recheck: \(diagSettingsWindowState(diagWindow)) appActive=\(NSApp.isActive)")
+        }
     }
 
     // Settings live-sync (v2.16.0): the controls used to refresh
@@ -11127,7 +11239,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window === settingsWindow else { return }
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("windowDidBecomeKey: \(diagSettingsWindowState(window))")
         syncSettingsControls()
+    }
+
+    // DIAG-SETTINGS (temporary — remove after diagnosis)
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindow else { return }
+        diagSettings("windowWillClose: \(diagSettingsWindowState(window))")
     }
 
     private func settingsStack(in view: NSView) -> NSStackView {
@@ -11256,8 +11377,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     private func buildSettingsWindow() {
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("buildSettingsWindow entry")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 540),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("buildSettingsWindow: window created \(diagSettingsWindowState(window))")
         window.title = "ClipKeep Settings"
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -11403,6 +11528,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         gItem.label = "General"
         gItem.view = general
         tabs.addTabViewItem(gItem)
+        diagSettings("buildSettingsWindow: General tab added") // DIAG-SETTINGS (temporary — remove after diagnosis)
 
         // Appearance — Visual Gallery (the adopted Dec 8
         // mockup style): the theme is picked from live
@@ -11520,6 +11646,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         aItem.label = "Appearance"
         aItem.view = appearance
         tabs.addTabViewItem(aItem)
+        diagSettings("buildSettingsWindow: Appearance tab added") // DIAG-SETTINGS (temporary — remove after diagnosis)
 
         // Updates
         let updates = NSView()
@@ -11550,6 +11677,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         uItem.label = "Updates"
         uItem.view = updates
         tabs.addTabViewItem(uItem)
+        diagSettings("buildSettingsWindow: Updates tab added") // DIAG-SETTINGS (temporary — remove after diagnosis)
 
         // Excluded Apps — same list layout as the standalone window.
         let excluded = NSView()
@@ -11606,6 +11734,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         eItem.label = "Excluded Apps"
         eItem.view = excluded
         tabs.addTabViewItem(eItem)
+        diagSettings("buildSettingsWindow: Excluded Apps tab added") // DIAG-SETTINGS (temporary — remove after diagnosis)
 
         // Account (v2.18.0) — the Form design: the same
         // sign-in controls and identity rows the panel's Sync
@@ -11790,11 +11919,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         acctItem.label = "Account"
         acctItem.view = account
         tabs.addTabViewItem(acctItem)
+        diagSettings("buildSettingsWindow: Account tab added") // DIAG-SETTINGS (temporary — remove after diagnosis)
 
         settingsWindow = window
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("buildSettingsWindow exit: settingsWindow assigned \(diagSettingsWindowState(settingsWindow))")
     }
 
     func syncSettingsControls() {
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("syncSettingsControls entry")
         settingsPauseSwitch?.state = capturePaused ? .on : .off
         settingsClickSwitch?.state = pasteOnSingleClick ? .on : .off
         settingsSecretDetectionSwitch?.state = store.secretDetectionEnabled ? .on : .off
@@ -11825,6 +11959,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshSettingsUpdateStatus()
         refreshSettingsExclusionsList()
         refreshSettingsAccount()
+        // DIAG-SETTINGS (temporary — remove after diagnosis)
+        diagSettings("syncSettingsControls exit")
     }
 
     // Selection states for the Visual Gallery controls,
