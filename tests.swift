@@ -2130,6 +2130,68 @@ struct ClipKeepTests {
               pstoreReloaded.check == pstore.check && pstoreReloaded.check != nil)
         try? FileManager.default.removeItem(at: protectedDir)
 
+        // Smart Boards (Dec 10, 2026) — the matcher the
+        // phone implements in smartboard.ts: board names
+        // match on their core name (emoji/symbols stripped),
+        // sources match by identity then domain stem, and
+        // the insert funnel files a boardless clip under
+        // the board its source names.
+        checkEqual("smartboard: emoji stripped from the board key",
+                   normalizeBoardKey("Instagram 📸"), "instagram")
+        checkEqual("smartboard: laptop board key",
+                   normalizeBoardKey("Laptop 💻"), "laptop")
+        checkEqual("smartboard: emoji-only name keys to nothing",
+                   normalizeBoardKey("📸"), "")
+        checkEqual("smartboard: instagram.com stems to instagram",
+                   smartBoardDomainStem("https://www.instagram.com/p/ABC123/"), "instagram")
+        checkEqual("smartboard: instagr.am aliases to instagram",
+                   smartBoardDomainStem("https://instagr.am/p/x"), "instagram")
+        checkEqual("smartboard: youtu.be aliases to youtube",
+                   smartBoardDomainStem("https://youtu.be/abc123"), "youtube")
+        checkEqual("smartboard: co.uk registrable is the third label",
+                   smartBoardDomainStem("https://www.bbc.co.uk/news/1"), "bbc")
+        checkEqual("smartboard: bundle id reduces to its app stem",
+                   smartBoardSourceKeys(sourceApp: nil, sourceId: "com.instagram.android").first,
+                   "instagram")
+        let sbBoards = ["Instagram 📸", "Laptop 💻"]
+        checkEqual("smartboard: an instagram link files under the emoji board",
+                   smartBoardMatch(sourceApp: "Safari", sourceId: "com.apple.Safari",
+                                   text: "https://www.instagram.com/p/ABC123/", boards: sbBoards),
+                   "Instagram 📸")
+        checkEqual("smartboard: a source-tagged image files by identity",
+                   smartBoardMatch(sourceApp: "Instagram", sourceId: nil, text: nil, boards: sbBoards),
+                   "Instagram 📸")
+        check("smartboard: a non-matching source files nowhere",
+              smartBoardMatch(sourceApp: "WhatsApp", sourceId: nil, text: "hello", boards: sbBoards) == nil)
+        check("smartboard: no matching board exists → no filing, no creation",
+              smartBoardMatch(sourceApp: nil, sourceId: nil,
+                              text: "https://www.instagram.com/p/x/", boards: ["Laptop 💻"]) == nil)
+        checkEqual("smartboard: case difference still matches, board keeps its spelling",
+                   smartBoardMatch(sourceApp: "INSTAGRAM", sourceId: nil, text: nil, boards: ["instagram"]),
+                   "instagram")
+
+        // The insert funnel itself: a boardless capture is
+        // filed; a capture already carrying a board is left
+        // exactly where the user put it.
+        let sbStore = ClipStore()
+        sbStore.boards = ["Instagram 📸", "Laptop 💻"]
+        let sbNow = Date().timeIntervalSince1970
+        sbStore.insert(ClipItem(id: "sb-link", kind: "text",
+                                text: "https://www.instagram.com/p/smartboard-funnel/",
+                                imageFile: nil, createdAt: sbNow, pinned: false, filePath: nil,
+                                sourceApp: "Safari", sourceBundleID: "com.apple.Safari",
+                                ocrText: nil, board: nil, contentHash: nil))
+        checkEqual("smartboard: insert files an instagram link under Instagram 📸",
+                   sbStore.items.first { $0.id == "sb-link" }?.board, "Instagram 📸")
+        sbStore.insert(ClipItem(id: "sb-manual", kind: "text",
+                                text: "https://www.instagram.com/p/smartboard-manual/",
+                                imageFile: nil, createdAt: sbNow + 1, pinned: false, filePath: nil,
+                                sourceApp: "Safari", sourceBundleID: "com.apple.Safari",
+                                ocrText: nil, board: "Laptop 💻", contentHash: nil))
+        checkEqual("smartboard: insert never moves a manually filed clip",
+                   sbStore.items.first { $0.id == "sb-manual" }?.board, "Laptop 💻")
+        sbStore.boards = []
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
