@@ -1925,6 +1925,211 @@ struct ClipKeepTests {
         check("render key: snippet toggle rebuilds",
               keyVariant { $0.isSnippet = true } != baseKey)
 
+        // Protected rooms — the vault crypto, pinned to the
+        // SHARED test vector the phone implements too: the
+        // same passphrase, salt and nonce must produce the
+        // same key and the same ciphertext on both devices,
+        // or nothing the phone protects can ever be read
+        // here (and vice versa).
+        let vectorSalt = Data(repeating: 0x07, count: 16)
+        checkEqual("protected: vector salt base64",
+                   vectorSalt.base64EncodedString(), "BwcHBwcHBwcHBwcHBwcHBw==")
+        let vectorKey = vaultDeriveKey(passphrase: "correct horse battery staple",
+                                       salt: vectorSalt, iterations: 1000)
+        check("protected: key derivation succeeds", vectorKey != nil)
+        checkEqual("protected: PBKDF2-HMAC-SHA256 vector",
+                   vectorKey.map { vaultHex($0) },
+                   "ad95c12f53f02b757889826b15237fd9abb0e8e6f7341b1259c9238df982873c")
+        // The pure-Swift fallback must agree with the
+        // CommonCrypto path, bit for bit.
+        checkEqual("protected: PBKDF2 fallback agrees",
+                   vaultHex(pbkdf2SHA256Fallback(passphrase: Data("correct horse battery staple".utf8),
+                                                 salt: vectorSalt, iterations: 1000)),
+                   "ad95c12f53f02b757889826b15237fd9abb0e8e6f7341b1259c9238df982873c")
+        let vectorNonce = Data(repeating: 0x03, count: 12)
+        checkEqual("protected: vector nonce base64",
+                   vectorNonce.base64EncodedString(), "AwMDAwMDAwMDAwMD")
+        let vectorCT = vectorKey.flatMap {
+            vaultEncrypt(key: $0, nonce: vectorNonce, plaintext: Data("{\"text\":\"hunter2\"}".utf8))
+        }
+        checkEqual("protected: AES-256-GCM vector",
+                   vectorCT?.base64EncodedString(),
+                   "MEjyPziWvBqRPdg2VIRHNwkG+S9+1Ta/8PtsgZXJ+z+SQA==")
+        let vectorBack = vectorKey.flatMap { k in
+            vectorCT.flatMap { vaultDecrypt(key: k, nonce: vectorNonce, ciphertext: $0) }
+        }
+        checkEqual("protected: the vector decrypts back",
+                   vectorBack.map { String(data: $0, encoding: .utf8) ?? "" },
+                   "{\"text\":\"hunter2\"}")
+        check("protected: a wrong key fails the GCM tag",
+              vaultDecrypt(key: Data(repeating: 0x09, count: 32),
+                           nonce: vectorNonce, ciphertext: vectorCT ?? Data()) == nil)
+        check("protected: a tampered ciphertext fails the GCM tag",
+              vaultDecrypt(key: vectorKey ?? Data(),
+                           nonce: vectorNonce,
+                           ciphertext: Data(repeating: 0x00, count: (vectorCT ?? Data()).count)) == nil)
+
+        // The envelope: content out, content back.
+        let vectorEnvelope = SyncProtectedEnvelope(
+            v: 1, room: "sensitive", kdfSalt: vectorSalt.base64EncodedString(), iter: 1000,
+            nonce: vectorNonce.base64EncodedString(), ct: vectorCT?.base64EncodedString() ?? "",
+            blob: nil)
+        checkEqual("protected: content decrypts to its text",
+                   vaultDecryptContent(envelope: vectorEnvelope, key: vectorKey ?? Data())?.text,
+                   "hunter2")
+        check("protected: content refuses a wrong key",
+              vaultDecryptContent(envelope: vectorEnvelope,
+                                  key: Data(repeating: 0x09, count: 32)) == nil)
+        checkEqual("protected: verify-against-record returns the key",
+                   vaultVerifyAgainstRecord(passphrase: "correct horse battery staple",
+                                            envelope: vectorEnvelope).map { vaultHex($0) },
+                   "ad95c12f53f02b757889826b15237fd9abb0e8e6f7341b1259c9238df982873c")
+        check("protected: verify-against-record refuses a wrong passphrase",
+              vaultVerifyAgainstRecord(passphrase: "Tr0ub4dor&3", envelope: vectorEnvelope) == nil)
+
+        // The check value: an empty vault can still verify
+        // a passphrase — the right one opens it, a wrong
+        // one does not.
+        let madeCheck = vaultMakeCheck(passphrase: "correct horse battery staple",
+                                       salt: vectorSalt, iterations: 1000, nonce: vectorNonce)
+        check("protected: check value is built", madeCheck != nil)
+        if let madeCheck {
+            checkEqual("protected: the check value verifies the right passphrase",
+                       vaultVerifyCheck(passphrase: "correct horse battery staple",
+                                        check: madeCheck.check).map { vaultHex($0) },
+                       "ad95c12f53f02b757889826b15237fd9abb0e8e6f7341b1259c9238df982873c")
+            check("protected: the check value refuses a wrong passphrase",
+                  vaultVerifyCheck(passphrase: "wrong horse", check: madeCheck.check) == nil)
+        }
+
+        // The wire shape: a protected record carries the
+        // envelope and NO content; an ordinary record
+        // carries no envelope key at all.
+        let blobSHA = String(repeating: "a", count: 64)
+        let protectedWireJSON = """
+        {"schema":1,"id":"p1","kind":"image","createdAt":400,"updatedAt":500,\
+        "pinned":false,"board":null,\
+        "origin":{"deviceId":"dev-b","platform":"ios"},"deleted":false,\
+        "protected":{"v":1,"room":"private","kdfSalt":"BwcHBwcHBwcHBwcHBwcHBw==",\
+        "iter":210000,"nonce":"AwMDAwMDAwMDAwMD","ct":"AAAA",\
+        "blob":{"sha256":"\(blobSHA)","ext":"png","size":12345,"nonce":"AwMDAwMDAwMDAwMD"}}}
+        """
+        let protectedWire = try! JSONDecoder().decode(SyncClipRecord.self,
+                                                      from: Data(protectedWireJSON.utf8))
+        check("protected wire: the envelope decodes",
+              protectedWire.protected?.room == "private" && protectedWire.protected?.iter == 210000)
+        check("protected wire: the blob decodes",
+              protectedWire.protected?.blob?.sha256 == blobSHA
+                  && protectedWire.protected?.blob?.size == 12345
+                  && protectedWire.protected?.blob?.ext == "png")
+        check("protected wire: content keys stay absent",
+              protectedWire.text == nil && protectedWire.image == nil && protectedWire.board == nil)
+        check("protected wire: an ordinary record has no envelope", outRecord.protected == nil)
+        let ordinaryObj = (try! JSONSerialization.jsonObject(with: pushData)) as? [String: Any]
+        let ordinaryClip = (ordinaryObj?["clips"] as? [[String: Any]])?.first
+        check("protected wire: an ordinary record omits the protected key",
+              ordinaryClip?["protected"] == nil)
+        let protectedPushData = try! JSONEncoder().encode(SyncPushRequest(clips: [protectedWire]))
+        let protectedPushObj = (try! JSONSerialization.jsonObject(with: protectedPushData)) as? [String: Any]
+        let protectedPushedClip = (protectedPushObj?["clips"] as? [[String: Any]])?.first
+        check("protected wire: an encoded protected record carries the envelope",
+              (protectedPushedClip?["protected"] as? [String: Any])?["room"] as? String == "private")
+
+        // Routing: where a pulled record goes.
+        var heldRecord = wireRecord(id: "held-1")
+        heldRecord.protected = vectorEnvelope
+        var heldTombstone = wireRecord(id: "held-1")
+        heldTombstone.deleted = true
+        checkEqual("protected route: a protected record is held",
+                   protectedRoute(record: heldRecord, heldIDs: []), .store)
+        checkEqual("protected route: an ordinary record flows normally",
+                   protectedRoute(record: wireRecord(id: "x"), heldIDs: []), .normal)
+        checkEqual("protected route: unprotecting ends the hold and flows normally",
+                   protectedRoute(record: wireRecord(id: "held-1"), heldIDs: ["held-1"]),
+                   .removeAndNormal)
+        checkEqual("protected route: a tombstone for a held id clears the hold",
+                   protectedRoute(record: heldTombstone, heldIDs: ["held-1"]),
+                   .protectedTombstone)
+        checkEqual("protected route: a tombstone for an unheld id is ordinary",
+                   protectedRoute(record: heldTombstone, heldIDs: []), .ordinaryTombstone)
+
+        // The protected store: LWW holds, tombstones,
+        // unprotects, the Sensitive expiry, persistence.
+        let protectedDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipkeep-protected-tests-\(UUID().uuidString)")
+        let pstore = ProtectedStore(directory: protectedDir)
+        func protectedRec(id: String, room: String, updatedAt: Double,
+                          createdAt: Double = 400) -> SyncClipRecord {
+            var r = wireRecord(id: id, updatedAt: updatedAt)
+            r.createdAt = createdAt
+            var env = vectorEnvelope
+            env.room = room
+            r.protected = env
+            return r
+        }
+        check("protected store: an upsert holds the clip",
+              pstore.upsert(record: protectedRec(id: "ps1", room: "private", updatedAt: 500)))
+        checkEqual("protected store: the held clip keeps its room",
+                   pstore.clipsByID["ps1"]?.room, "private")
+        check("protected store: an older update loses LWW",
+              !pstore.upsert(record: protectedRec(id: "ps1", room: "private", updatedAt: 450)))
+        check("protected store: a newer update wins LWW",
+              pstore.upsert(record: protectedRec(id: "ps1", room: "private", updatedAt: 600)))
+        checkEqual("protected store: the winner's updatedAt is held",
+                   pstore.clipsByID["ps1"]?.updatedAt, 600)
+        pstore.remove(id: "ps1")
+        check("protected store: a removal ends the hold", pstore.clipsByID["ps1"] == nil)
+
+        // Sensitive expiry: createdAt + 24h, and only the
+        // Sensitive room expires.
+        let expiryNow = 1_700_000_000.0
+        _ = pstore.upsert(record: protectedRec(id: "old-secret", room: "sensitive",
+                                               updatedAt: 500, createdAt: expiryNow - 25 * 60 * 60))
+        _ = pstore.upsert(record: protectedRec(id: "fresh-secret", room: "sensitive",
+                                               updatedAt: 500, createdAt: expiryNow - 60 * 60))
+        _ = pstore.upsert(record: protectedRec(id: "old-media", room: "private",
+                                               updatedAt: 500, createdAt: expiryNow - 25 * 60 * 60))
+        check("protected expiry: 25h-old sensitive is expired",
+              protectedSensitiveExpired(createdAt: expiryNow - 25 * 60 * 60, now: expiryNow))
+        check("protected expiry: 1h-old sensitive is not",
+              !protectedSensitiveExpired(createdAt: expiryNow - 60 * 60, now: expiryNow))
+        checkEqual("protected expiry: the purge drops exactly the expired sensitive clip",
+                   pstore.purgeExpiredSensitive(now: expiryNow), 1)
+        check("protected expiry: the fresh sensitive and the old private clip survive",
+              pstore.clipsByID["fresh-secret"] != nil && pstore.clipsByID["old-media"] != nil)
+
+        // Local delete: the clip goes, a content-free
+        // tombstone waits for its push.
+        pstore.deleteLocally(id: "old-media", at: 900)
+        check("protected delete: the clip leaves the hold", pstore.clipsByID["old-media"] == nil)
+        check("protected delete: a pending tombstone is recorded",
+              pstore.pendingTombstones["old-media"]?.updatedAt == 900)
+        if let stone = pstore.pendingTombstones["old-media"] {
+            let tombRecord = syncProtectedTombstoneRecord(id: "old-media", stone: stone,
+                                                          deviceID: "this-mac")
+            check("protected delete: the tombstone record is a bare delete",
+                  tombRecord.deleted && tombRecord.protected == nil
+                      && tombRecord.text == nil && tombRecord.updatedAt == 900)
+        }
+        pstore.clearPendingTombstone(id: "old-media")
+        check("protected delete: an answered tombstone clears",
+              pstore.pendingTombstones["old-media"] == nil)
+
+        // Persistence: a second store over the same folder
+        // sees the same holds and the same check value. (A
+        // private clip carries this check — a sensitive
+        // one would be purged by the reload's own expiry
+        // sweep, its fixture dates being what they are.)
+        _ = pstore.upsert(record: protectedRec(id: "persist-media", room: "private", updatedAt: 500))
+        if let madeCheck { pstore.setCheck(madeCheck.check) }
+        let pstoreReloaded = ProtectedStore(directory: protectedDir)
+        check("protected store: holds survive a reload",
+              pstoreReloaded.clipsByID["persist-media"]?.room == "private"
+                  && pstoreReloaded.clipsByID["persist-media"]?.updatedAt == 500)
+        check("protected store: the check value survives a reload",
+              pstoreReloaded.check == pstore.check && pstoreReloaded.check != nil)
+        try? FileManager.default.removeItem(at: protectedDir)
+
         print("—")
         if failedChecks == 0 {
             print("ALL \(totalChecks) CHECKS PASSED")
