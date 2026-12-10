@@ -3866,6 +3866,11 @@ struct SyncFileRef: Codable, Equatable {
     var name: String
     var size: Int
     var bytesSynced: Bool
+    // Protected video/document clips carry the PLAINTEXT
+    // digest here (inside the sealed content) so the Mac
+    // can verify decrypted bytes before display. Optional
+    // — ordinary file refs omit it on the wire.
+    var sha256: String? = nil
 }
 
 struct SyncOrigin: Codable, Equatable {
@@ -4365,6 +4370,20 @@ struct ProtectedContent: Codable, Equatable {
     var ocrText: String?
     var image: SyncImageRef?
     var file: SyncFileRef?
+    // Private video/document clips (Dec 10, 2026): the
+    // wire record's kind stays "file" and the blob's ext
+    // stays "bin" — the TRUE kind, name, extension,
+    // duration and plaintext digest ride inside the
+    // encryption, here and in the file ref. All optional
+    // with nil defaults: content written before they
+    // existed (protected images, text) decodes nil, and
+    // the Mac falls back to the refs it already knows.
+    var kind: String? = nil
+    var name: String? = nil
+    var ext: String? = nil
+    var duration: Double? = nil
+    var mimeType: String? = nil
+    var sha256: String? = nil
 }
 
 // The local check value: the encryption of a known
@@ -4479,6 +4498,120 @@ func vaultDecryptContent(envelope: SyncProtectedEnvelope, key: Data) -> Protecte
           let ct = Data(base64Encoded: envelope.ct),
           let plain = vaultDecrypt(key: key, nonce: nonce, ciphertext: ct) else { return nil }
     return try? JSONDecoder().decode(ProtectedContent.self, from: plain)
+}
+
+// What a protected clip's blob holds, for the gated
+// view's rendering (pure — covered by tests.swift).
+// Private video/document records arrive as wire kind
+// "file" with blob ext "bin" — deliberately uninformative
+// outside the seal — so the content's own kind/ext/name
+// are the strongest signals, then its MIME type, then
+// the record kind and refs. The blob's ext counts only
+// when it isn't "bin" (protected images keep their true
+// image ext). An unknown extension on a non-text clip
+// still classifies as a document — a generic file the
+// user can open in its default app — rather than
+// stranding bytes the Mac cannot name.
+enum ProtectedMediaKind: Equatable {
+    case image
+    case video
+    case document
+    case none
+}
+
+func protectedMediaKind(kind: String, content: ProtectedContent?,
+                        blobExt: String?) -> ProtectedMediaKind {
+    let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp",
+                                  "heic", "heif", "tiff", "tif", "bmp"]
+    let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+    let contentKind = content?.kind?.lowercased()
+    if contentKind == "image" { return .image }
+    if contentKind == "video" { return .video }
+    if contentKind == "document" || contentKind == "file" { return .document }
+    var ext = (content?.ext ?? "").lowercased()
+    if ext.hasPrefix(".") { ext = String(ext.dropFirst()) }
+    if ext.isEmpty, let name = content?.name ?? content?.file?.name {
+        ext = (name as NSString).pathExtension.lowercased()
+    }
+    if ext.isEmpty {
+        let blob = (blobExt ?? "").lowercased()
+        if blob != "bin" { ext = blob }
+    }
+    if imageExts.contains(ext) { return .image }
+    if videoExts.contains(ext) { return .video }
+    if let mime = content?.mimeType?.lowercased() {
+        if mime.hasPrefix("image/") { return .image }
+        if mime.hasPrefix("video/") { return .video }
+        if !mime.isEmpty { return .document }
+    }
+    if kind == "image" || content?.image != nil { return .image }
+    if kind == "video" { return .video }
+    if kind == "file" || content?.file != nil { return .document }
+    if !ext.isEmpty && kind != "text" && kind != "link" && kind != "color" {
+        return .document
+    }
+    return .none
+}
+
+// An extension safe to put on a temp file: short and
+// alphanumeric, or the caller's fallback. The blob's
+// ext comes from another device's record, so it is
+// never trusted as a path component as-is.
+func protectedSafeExtension(_ ext: String?, fallback: String) -> String {
+    var cleaned = (ext ?? "").lowercased()
+    if cleaned.hasPrefix(".") { cleaned = String(cleaned.dropFirst()) }
+    guard !cleaned.isEmpty, cleaned.count <= 10,
+          cleaned.allSatisfy({ $0.isLetter || $0.isNumber }) else { return fallback }
+    return cleaned
+}
+
+// The true file extension for a media clip's temp
+// file (pure — covered by tests.swift): the content's
+// ext field (bare or dotted), else the name's path
+// extension, sanitised either way. Never the blob's
+// ext — that is "bin" for video/documents by design.
+func protectedMediaExtension(content: ProtectedContent?, fallback: String) -> String {
+    if let ext = content?.ext, !ext.isEmpty {
+        return protectedSafeExtension(ext, fallback: fallback)
+    }
+    if let name = content?.name ?? content?.file?.name {
+        return protectedSafeExtension((name as NSString).pathExtension, fallback: fallback)
+    }
+    return fallback
+}
+
+// Decrypt a downloaded blob (pure — covered by
+// tests.swift): the ciphertext must hash to the
+// envelope's address before the key is even tried, so
+// a corrupt or substituted download is refused as
+// corrupt, and a wrong key fails the GCM tag. Nil is
+// never a plaintext fallback — there is none.
+func vaultDecryptBlob(blob: SyncProtectedBlob, key: Data, ciphertext: Data) -> Data? {
+    guard sha256Hex(ciphertext) == blob.sha256.lowercased(),
+          let nonce = Data(base64Encoded: blob.nonce) else { return nil }
+    return vaultDecrypt(key: key, nonce: nonce, ciphertext: ciphertext)
+}
+
+// The plaintext identity check: an image ref's sha256
+// hashes the PLAINTEXT (see ProtectedContent), so
+// decrypted bytes that don't match it are not the
+// clip the envelope describes. Content without an
+// image ref carries no plaintext hash to check — the
+// ciphertext digest and GCM tag already vouched for
+// those bytes.
+func protectedPlaintextDigestMatches(content: ProtectedContent?, plaintext: Data) -> Bool {
+    let expected = content?.image?.sha256 ?? content?.sha256 ?? content?.file?.sha256
+    guard let expected, !expected.isEmpty else { return true }
+    return sha256Hex(plaintext) == expected.lowercased()
+}
+
+// How a protected blob fetch ended, so the gated view
+// can say honestly which sealed state a clip is in.
+enum ProtectedBlobFetchResult {
+    case bytes(Data)     // ciphertext, digest-verified
+    case notUploaded     // the origin device hasn't pushed the bytes yet
+    case corrupt         // bytes arrived but don't hash to the envelope
+    case unavailable     // no answer: offline, signed out, sync off
 }
 
 // Build a check value for a passphrase over a salt: the
@@ -5595,6 +5728,36 @@ final class SyncEngine {
         }
     }
 
+    // Fetch one protected clip's encrypted blob: presign
+    // a download by the ciphertext's hash (the same route
+    // image bytes use), pull the bytes, and verify the
+    // digest before handing them over. The bytes stay
+    // ciphertext here — decryption is the gated view's
+    // job, under the unlocked key, and nothing is written
+    // to disk on this path.
+    func fetchProtectedBlob(_ blob: SyncProtectedBlob,
+                            completion: @escaping (ProtectedBlobFetchResult) -> Void) {
+        presign(sha256: blob.sha256, ext: blob.ext, action: "download") { response in
+            guard let response else { completion(.unavailable); return }
+            guard response.exists else { completion(.notUploaded); return }
+            guard let downloadUrl = response.downloadUrl,
+                  let url = URL(string: downloadUrl) else {
+                completion(.unavailable)
+                return
+            }
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                DispatchQueue.main.async {
+                    guard let data else { completion(.unavailable); return }
+                    guard sha256Hex(data) == blob.sha256.lowercased() else {
+                        completion(.corrupt)
+                        return
+                    }
+                    completion(.bytes(data))
+                }
+            }.resume()
+        }
+    }
+
     // MARK: Transport
 
     // One API call with the current ID token. On 401,
@@ -5773,6 +5936,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var protectedLockButton: NSButton?
     var protectedKey: Data?
     var protectedClipboardClearWork: DispatchWorkItem?
+    // Decrypted-media state, alive only while unlocked:
+    // rendered image/video views, their players, the
+    // temp files video/document plaintext was written
+    // to, per-clip error/loading states, and the idle
+    // relock timer. protectedCleanupMedia() empties all
+    // of it — and deletes the temp directory — on every
+    // relock path. The generation counter invalidates
+    // blob fetches still in flight when a relock lands,
+    // so a late download can never decrypt into a locked
+    // (or freshly re-unlocked) session.
+    var protectedMediaViews: [String: NSView] = [:]
+    var protectedPlayers: [String: AVPlayer] = [:]
+    var protectedTempFiles: [String: URL] = [:]
+    var protectedTempDir: URL?
+    var protectedMediaErrors: [String: String] = [:]
+    var protectedMediaLoading: Set<String> = []
+    var protectedIdleTimer: Timer?
+    var protectedSessionGeneration = 0
     var syncEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "ClipKeepSyncEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "ClipKeepSyncEnabled") }
@@ -11891,14 +12072,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // check value exists yet), the two rooms list their
     // clips decrypted: text readable and copyable (the
     // clipboard clears itself about a minute later, the
-    // phone's rule), images and files by the metadata
-    // their content JSON carries. Deleting removes the
-    // clip locally and files its tombstone push with the
-    // sync engine. Closing the window relocks (see
-    // windowWillClose above).
+    // phone's rule), private images rendered in memory,
+    // private video played and documents opened from a
+    // protected temp directory on explicit request.
+    // Deleting removes the clip locally and files its
+    // tombstone push with the sync engine. Closing the
+    // window — or five idle minutes — relocks and wipes
+    // every decrypted byte from memory and disk (see
+    // protectedRelock).
 
     @objc func showProtected() {
         if protectedWindow == nil { buildProtectedWindow() }
+        // While locked, any protected temp directory on
+        // disk is a leftover from a crash or force-quit —
+        // the live session's directory exists only while
+        // unlocked. Sweep it before anything is shown.
+        if protectedKey == nil { protectedSweepStaleTempDirs() }
         protectedStore.purgeExpiredSensitive()
         refreshProtectedList()
         protectedWindow?.center()
@@ -11910,6 +12099,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 480),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Protected"
+        // Keep the window out of screenshots and screen
+        // sharing/recordings. macOS has no FLAG_SECURE
+        // equivalent — this excludes the window from
+        // capture APIs, nothing stops a camera — but it
+        // is the strongest posture the platform offers.
+        window.sharingType = .none
         window.isReleasedWhenClosed = false
         window.level = .floating
         window.contentMinSize = NSSize(width: 560, height: 480)
@@ -12018,16 +12213,100 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             return
         }
         protectedKey = unlockedKey
+        protectedSessionGeneration += 1
         VaultKeychain.save(unlockedKey)
         protectedPassField?.stringValue = ""
+        protectedResetIdleTimer()
         refreshProtectedList()
     }
 
     @objc func protectedLockClicked() {
+        protectedRelock()
+    }
+
+    // The one relock path — Lock button, window close,
+    // idle timeout: the key goes (memory and Keychain),
+    // decrypted media is wiped, in-flight fetches are
+    // invalidated, and the list falls back to counts only.
+    func protectedRelock() {
+        protectedSessionGeneration += 1
         protectedKey = nil
         VaultKeychain.clear()
         protectedPassField?.stringValue = ""
+        protectedIdleTimer?.invalidate()
+        protectedIdleTimer = nil
+        protectedCleanupMedia()
         refreshProtectedList()
+    }
+
+    // Wipe every decrypted-media trace: players paused
+    // and released, rendered views dropped, the temp
+    // directory (video/document plaintext) deleted whole.
+    func protectedCleanupMedia() {
+        for player in protectedPlayers.values { player.pause() }
+        protectedPlayers = [:]
+        protectedMediaViews = [:]
+        protectedTempFiles = [:]
+        protectedMediaErrors = [:]
+        protectedMediaLoading = []
+        if let dir = protectedTempDir {
+            try? FileManager.default.removeItem(at: dir)
+            protectedTempDir = nil
+        }
+    }
+
+    // Five idle minutes relocks the vault. Reset by
+    // unlocking and by every action inside the window.
+    func protectedResetIdleTimer() {
+        protectedIdleTimer?.invalidate()
+        protectedIdleTimer = nil
+        guard protectedKey != nil else { return }
+        protectedIdleTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+            self?.protectedRelock()
+        }
+    }
+
+    // Crash leftovers: protected temp directories from a
+    // session that never got to clean up. Only called
+    // while locked, when none of them can be live.
+    func protectedSweepStaleTempDirs() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: tmp, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("ClipKeepProtected-") {
+            try? FileManager.default.removeItem(at: entry)
+        }
+    }
+
+    // The session's protected temp directory, created on
+    // first use: per-user temp location, 0700, random
+    // name. Video/document plaintext lives here and
+    // nowhere else, and only until relock deletes it.
+    func protectedEnsureTempDir() -> URL? {
+        if let dir = protectedTempDir { return dir }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClipKeepProtected-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        protectedTempDir = dir
+        return dir
+    }
+
+    // Write decrypted bytes to a fresh 0600 temp file
+    // under a random name — never the clip's real name,
+    // which is itself decrypted content. The extension
+    // is sanitised (protectedSafeExtension) so the
+    // default app / AVFoundation still recognise it.
+    func protectedWriteTempFile(_ data: Data, ext: String) -> URL? {
+        guard let dir = protectedEnsureTempDir() else { return nil }
+        let url = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        let created = FileManager.default.createFile(
+            atPath: url.path, contents: data,
+            attributes: [.posixPermissions: 0o600])
+        return created ? url : nil
     }
 
     func refreshProtectedList() {
@@ -12048,7 +12327,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             stack.addArrangedSubview(label)
             return
         }
-        protectedStatusLabel?.stringValue = "Unlocked. Sensitive clips expire 24 hours after they were created; closing this window locks the vault again."
+        protectedStatusLabel?.stringValue = "Unlocked. Sensitive clips expire 24 hours after they were created; closing this window, or five idle minutes, locks the vault again."
         if clips.isEmpty {
             let label = NSTextField(labelWithString: "The vault is empty.")
             label.textColor = .secondaryLabelColor
@@ -12067,12 +12346,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         }
     }
 
-    // One unlocked row: what the clip is, decrypted — and
-    // Copy / Delete. An envelope that won't open under
-    // the unlocked key (a vault whose clips came from a
-    // different passphrase) shows as undecryptable rather
-    // than pretending to be empty.
+    // One unlocked row: what the clip is, decrypted —
+    // Copy / Delete, and for private media a View / Play
+    // / Open action with the rendered media (or its
+    // honest sealed/error state) below. An envelope that
+    // won't open under the unlocked key (a vault whose
+    // clips came from a different passphrase) shows as
+    // undecryptable rather than pretending to be empty.
     private func protectedRow(for clip: ProtectedClip, key: Data) -> NSStackView {
+        let container = NSStackView()
+        container.orientation = .vertical
+        container.spacing = 6
+        container.alignment = .leading
         let row = NSStackView()
         row.orientation = .horizontal
         row.spacing = 8
@@ -12091,12 +12376,54 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             copy.identifier = NSUserInterfaceItemIdentifier(clip.id)
             row.addArrangedSubview(copy)
         }
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        if content != nil, mediaKind != .none, clip.envelope.blob != nil,
+           protectedMediaViews[clip.id] == nil {
+            let title = mediaKind == .image ? "View" : mediaKind == .video ? "Play" : "Open"
+            let action = NSButton(title: title, target: self,
+                                  action: #selector(protectedMediaClicked(_:)))
+            action.bezelStyle = .rounded
+            action.controlSize = .small
+            action.identifier = NSUserInterfaceItemIdentifier(clip.id)
+            action.isEnabled = !protectedMediaLoading.contains(clip.id)
+            row.addArrangedSubview(action)
+        }
         let delete = NSButton(title: "Delete", target: self, action: #selector(protectedDeleteClicked(_:)))
         delete.bezelStyle = .rounded
         delete.controlSize = .small
         delete.identifier = NSUserInterfaceItemIdentifier(clip.id)
         row.addArrangedSubview(delete)
-        return row
+        container.addArrangedSubview(row)
+        if let mediaView = protectedMediaViews[clip.id] {
+            container.addArrangedSubview(mediaView)
+            if protectedPlayers[clip.id] != nil {
+                let playing = (protectedPlayers[clip.id]?.rate ?? 0) != 0
+                let toggle = NSButton(title: playing ? "Pause" : "Play", target: self,
+                                      action: #selector(protectedPlayPauseClicked(_:)))
+                toggle.bezelStyle = .rounded
+                toggle.controlSize = .small
+                toggle.identifier = NSUserInterfaceItemIdentifier(clip.id)
+                container.addArrangedSubview(toggle)
+            }
+        } else if protectedMediaLoading.contains(clip.id) {
+            container.addArrangedSubview(protectedMediaNote("Downloading and decrypting…"))
+        } else if let error = protectedMediaErrors[clip.id] {
+            container.addArrangedSubview(protectedMediaNote(error))
+        } else if content != nil, mediaKind != .none, clip.envelope.blob == nil {
+            container.addArrangedSubview(protectedMediaNote(
+                "🔒 Sealed — this clip's bytes haven't synced to this Mac yet."))
+        }
+        return container
+    }
+
+    private func protectedMediaNote(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 2
+        return label
     }
 
     private func protectedRowTitle(clip: ProtectedClip, content: ProtectedContent?) -> String {
@@ -12105,23 +12432,161 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             let oneLine = text.replacingOccurrences(of: "\n", with: " ")
             return oneLine.count > 140 ? String(oneLine.prefix(140)) + "…" : oneLine
         }
-        if let image = content.image {
-            var title = "Image — \(image.file)"
-            if let width = image.width, let height = image.height {
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        if mediaKind != .none {
+            let name = content.name ?? content.file?.name ?? content.image?.file ?? "clip"
+            let label = mediaKind == .image ? "Image" : mediaKind == .video ? "Video" : "Document"
+            var title = "\(label) — \(name)"
+            if let width = content.image?.width, let height = content.image?.height {
                 title += " (\(width)×\(height))"
             }
-            if let blob = clip.envelope.blob {
-                title += " · \(blob.size) bytes, view lands later"
+            if let duration = content.duration, duration > 0 {
+                title += " · \(Int(duration.rounded()))s"
+            }
+            if let size = content.file?.size {
+                title += " (\(size) bytes)"
             }
             return title
-        }
-        if let file = content.file {
-            return "File — \(file.name) (\(file.size) bytes)"
         }
         if let ocr = content.ocrText, !ocr.isEmpty {
             return ocr.count > 140 ? String(ocr.prefix(140)) + "…" : ocr
         }
         return "\(clip.kind) clip"
+    }
+
+    // View / Play / Open a private media clip: download
+    // the ciphertext by its digest address, verify the
+    // digest, decrypt under the unlocked key, verify the
+    // plaintext digest the content carries, and only
+    // then render. Images stay in memory; video and
+    // documents go to the protected temp directory
+    // (AVFoundation and other apps need a file) and are
+    // deleted on relock. Every failure lands as an
+    // honest sealed/error note on the row — never a
+    // crash, never a plaintext fallback.
+    @objc func protectedMediaClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue, let key = protectedKey,
+              let clip = protectedStore.clipsByID[id],
+              let blob = clip.envelope.blob,
+              let content = vaultDecryptContent(envelope: clip.envelope, key: key)
+        else { return }
+        protectedResetIdleTimer()
+        // A document already decrypted this session just
+        // reopens — no second download, no second copy.
+        if let existing = protectedTempFiles[id],
+           protectedMediaViews[id] == nil,
+           FileManager.default.fileExists(atPath: existing.path) {
+            if !NSWorkspace.shared.open(existing) {
+                protectedMediaErrors[id] = "Couldn't open this document in its default app."
+                refreshProtectedList()
+            }
+            return
+        }
+        guard !protectedMediaLoading.contains(id) else { return }
+        protectedMediaLoading.insert(id)
+        protectedMediaErrors.removeValue(forKey: id)
+        refreshProtectedList()
+        let generation = protectedSessionGeneration
+        syncEngine.fetchProtectedBlob(blob) { [weak self] result in
+            guard let self, generation == self.protectedSessionGeneration,
+                  let currentKey = self.protectedKey else { return }
+            self.protectedMediaLoading.remove(id)
+            switch result {
+            case .notUploaded:
+                self.protectedMediaErrors[id] =
+                    "🔒 Sealed — this clip's bytes haven't finished syncing yet. Try again in a bit."
+            case .corrupt:
+                self.protectedMediaErrors[id] =
+                    "The downloaded bytes don't match this clip's digest, so they weren't decrypted."
+            case .unavailable:
+                self.protectedMediaErrors[id] =
+                    "Couldn't download this clip's bytes — check you're signed in with sync on, then try again."
+            case .bytes(let ciphertext):
+                guard let plaintext = vaultDecryptBlob(blob: blob, key: currentKey,
+                                                       ciphertext: ciphertext) else {
+                    self.protectedMediaErrors[id] =
+                        "Couldn't decrypt this clip's bytes under the unlocked key."
+                    break
+                }
+                guard protectedPlaintextDigestMatches(content: content, plaintext: plaintext) else {
+                    self.protectedMediaErrors[id] =
+                        "The decrypted bytes don't match this clip's digest, so they weren't shown."
+                    break
+                }
+                self.protectedPresentMedia(id: id, clip: clip, content: content,
+                                           plaintext: plaintext)
+            }
+            self.refreshProtectedList()
+        }
+    }
+
+    // Render verified plaintext by kind. Called only
+    // with bytes that passed the ciphertext digest, the
+    // GCM tag and the plaintext digest.
+    private func protectedPresentMedia(id: String, clip: ProtectedClip,
+                                       content: ProtectedContent, plaintext: Data) {
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        switch mediaKind {
+        case .image:
+            guard let image = NSImage(data: plaintext) else {
+                protectedMediaErrors[id] = "This clip's bytes decrypted but aren't a readable image."
+                return
+            }
+            let view = NSImageView()
+            view.image = image
+            view.imageScaling = .scaleProportionallyUpOrDown
+            view.imageAlignment = .alignCenter
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.widthAnchor.constraint(equalToConstant: 500),
+                view.heightAnchor.constraint(equalToConstant: 240)
+            ])
+            protectedMediaViews[id] = view
+        case .video:
+            let ext = protectedMediaExtension(content: content, fallback: "mp4")
+            guard let url = protectedWriteTempFile(plaintext, ext: ext) else {
+                protectedMediaErrors[id] = "Couldn't prepare this video for playback."
+                return
+            }
+            protectedTempFiles[id] = url
+            let player = AVPlayer(url: url)
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 280))
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.black.cgColor
+            let playerLayer = AVPlayerLayer(player: player)
+            playerLayer.frame = view.bounds
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            view.layer?.addSublayer(playerLayer)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.widthAnchor.constraint(equalToConstant: 500),
+                view.heightAnchor.constraint(equalToConstant: 280)
+            ])
+            protectedPlayers[id] = player
+            protectedMediaViews[id] = view
+            player.play()
+        case .document, .none:
+            let ext = protectedMediaExtension(content: content, fallback: "bin")
+            guard let url = protectedWriteTempFile(plaintext, ext: ext) else {
+                protectedMediaErrors[id] = "Couldn't prepare this document to open."
+                return
+            }
+            protectedTempFiles[id] = url
+            if !NSWorkspace.shared.open(url) {
+                protectedMediaErrors[id] = "Couldn't open this document in its default app."
+            }
+        }
+    }
+
+    @objc func protectedPlayPauseClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let player = protectedPlayers[id] else { return }
+        protectedResetIdleTimer()
+        if player.rate == 0 { player.play() } else { player.pause() }
+        refreshProtectedList()
     }
 
     // Copy a protected text clip, mirroring the phone:
@@ -12131,6 +12596,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         guard let id = sender.identifier?.rawValue, let key = protectedKey,
               let clip = protectedStore.clipsByID[id],
               let text = vaultDecryptContent(envelope: clip.envelope, key: key)?.text else { return }
+        protectedResetIdleTimer()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
@@ -12149,6 +12615,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
 
     @objc func protectedDeleteClicked(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
+        protectedResetIdleTimer()
+        // Any decrypted rendering of this clip goes now,
+        // temp file included — not at the next relock.
+        protectedPlayers[id]?.pause()
+        protectedPlayers.removeValue(forKey: id)
+        protectedMediaViews.removeValue(forKey: id)
+        if let temp = protectedTempFiles.removeValue(forKey: id) {
+            try? FileManager.default.removeItem(at: temp)
+        }
+        protectedMediaErrors.removeValue(forKey: id)
         protectedStore.deleteLocally(id: id, at: Date().timeIntervalSince1970)
         syncEngine.noteProtectedDeletion()
         refreshProtectedList()
@@ -12187,15 +12663,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // does this one.)
     // Protected rooms: closing the Protected window
     // relocks the vault — the in-memory key goes, and so
-    // does its Keychain copy, so the next open always
-    // starts at the passphrase field.
+    // does its Keychain copy and every decrypted media
+    // byte, so the next open always starts at the
+    // passphrase field.
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window === protectedWindow else { return }
-        protectedKey = nil
-        VaultKeychain.clear()
-        protectedPassField?.stringValue = ""
-        refreshProtectedList()
+        protectedRelock()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -13136,6 +13610,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applicationWillTerminate(_ notification: Notification) {
         store.saveNow()
         syncEngine.persistCachedAccount()
+        // No decrypted media outlives the process: the
+        // protected temp directory goes with it.
+        protectedCleanupMedia()
     }
 
     // MARK: Panel toggle + hotkeys

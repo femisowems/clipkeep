@@ -2130,6 +2130,95 @@ struct ClipKeepTests {
               pstoreReloaded.check == pstore.check && pstoreReloaded.check != nil)
         try? FileManager.default.removeItem(at: protectedDir)
 
+        // Protected media display (Dec 10, 2026): private
+        // video/document records arrive as wire kind
+        // "file" with blob ext "bin"; the true kind, name,
+        // ext, duration and plaintext digest live inside
+        // the sealed content. Classification, extension
+        // derivation, blob decryption and the plaintext
+        // digest check are pure and pinned here.
+        let videoContentJSON = """
+        {"kind":"video","name":"holiday.mov","ext":"mov","duration":42.5,\
+        "file":{"name":"holiday.mov","size":999,"bytesSynced":true}}
+        """
+        let videoContent = try! JSONDecoder().decode(
+            ProtectedContent.self, from: Data(videoContentJSON.utf8))
+        checkEqual("protected media: sealed kind classifies video despite bin blob",
+                   protectedMediaKind(kind: "file", content: videoContent, blobExt: "bin"),
+                   .video)
+        checkEqual("protected media: document ext classifies document",
+                   protectedMediaKind(kind: "file",
+                                      content: ProtectedContent(text: nil, linkTitle: nil,
+                                                                ocrText: nil, image: nil,
+                                                                file: nil, kind: nil,
+                                                                name: "report.pdf", ext: "pdf"),
+                                      blobExt: "bin"),
+                   .document)
+        checkEqual("protected media: image ext classifies image",
+                   protectedMediaKind(kind: "image", content: nil, blobExt: "png"),
+                   .image)
+        checkEqual("protected media: bin blob alone classifies nothing",
+                   protectedMediaKind(kind: "text", content: nil, blobExt: "bin"),
+                   .none)
+        checkEqual("protected media: unknown ext on a file opens as document",
+                   protectedMediaKind(kind: "file",
+                                      content: ProtectedContent(text: nil, linkTitle: nil,
+                                                                ocrText: nil, image: nil,
+                                                                file: nil, kind: nil,
+                                                                name: "archive.xyz123", ext: "xyz123"),
+                                      blobExt: "bin"),
+                   .document)
+        checkEqual("protected media: true extension from content ext",
+                   protectedMediaExtension(content: videoContent, fallback: "mp4"), "mov")
+        checkEqual("protected media: extension falls back to the name",
+                   protectedMediaExtension(
+                       content: ProtectedContent(text: nil, linkTitle: nil, ocrText: nil,
+                                                 image: nil, file: nil, kind: nil,
+                                                 name: "notes.PDF"),
+                       fallback: "bin"),
+                   "pdf")
+        checkEqual("protected media: traversal ext is refused",
+                   protectedSafeExtension("../../etc/passwd", fallback: "bin"), "bin")
+        checkEqual("protected media: dotted ext is cleaned",
+                   protectedSafeExtension(".MP4", fallback: "bin"), "mp4")
+
+        // Blob decryption: ciphertext digest first, then
+        // the GCM tag; the plaintext digest after.
+        if let key = vectorKey {
+            let mediaPlain = Data("fake-video-bytes".utf8)
+            let mediaNonce = Data(repeating: 0x05, count: 12)
+            if let mediaCT = vaultEncrypt(key: key, nonce: mediaNonce, plaintext: mediaPlain) {
+                let mediaBlob = SyncProtectedBlob(sha256: sha256Hex(mediaCT), ext: "bin",
+                                                  size: mediaCT.count,
+                                                  nonce: mediaNonce.base64EncodedString())
+                checkEqual("protected media: blob decrypts under the vault key",
+                           vaultDecryptBlob(blob: mediaBlob, key: key, ciphertext: mediaCT),
+                           mediaPlain)
+                check("protected media: a substituted download fails the digest",
+                      vaultDecryptBlob(blob: mediaBlob, key: key,
+                                       ciphertext: Data("other-bytes".utf8)) == nil)
+                check("protected media: a wrong key fails the blob GCM tag",
+                      vaultDecryptBlob(blob: mediaBlob,
+                                       key: Data(repeating: 0x09, count: 32),
+                                       ciphertext: mediaCT) == nil)
+                let digestContent = ProtectedContent(
+                    text: nil, linkTitle: nil, ocrText: nil, image: nil, file: nil,
+                    kind: "video", name: "holiday.mov", ext: "mov",
+                    sha256: sha256Hex(mediaPlain))
+                check("protected media: plaintext digest matches",
+                      protectedPlaintextDigestMatches(content: digestContent,
+                                                      plaintext: mediaPlain))
+                check("protected media: plaintext digest mismatch is refused",
+                      !protectedPlaintextDigestMatches(content: digestContent,
+                                                       plaintext: Data("tampered".utf8)))
+                check("protected media: no digest on record, nothing to refuse",
+                      protectedPlaintextDigestMatches(content: videoContent,
+                                                      plaintext: mediaPlain))
+            } else {
+                check("protected media: blob fixture encrypts", false)
+            }
+        }
+
         // Smart Boards (Dec 10, 2026) — the matcher the
         // phone implements in smartboard.ts: board names
         // match on their core name (emoji/symbols stripped),
