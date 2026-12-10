@@ -640,6 +640,22 @@ final class ClipStore {
         // one place detection runs for new clips — gated
         // by the Detect toggle (round 2).
         item.refreshSecretFlag(detectionEnabled: secretDetectionEnabled)
+        // Smart Boards (Dec 10, 2026): a clip born with no
+        // board takes the existing board its source names —
+        // source app / bundle id first, then the domain of a
+        // URL in its text (see smartBoardMatch below). Never
+        // a secret: a boarded clip is a keeper that never
+        // expires, and a secret must not be silently kept.
+        // The board is set before the insert lands, so the
+        // callers' noteSyncMutation carries it out like any
+        // manual filing.
+        if item.board == nil && !item.isSecret {
+            item.board = smartBoardMatch(sourceApp: item.sourceApp,
+                                         sourceId: item.sourceBundleID,
+                                         text: item.text,
+                                         boards: boardPopupNames(boards: boards,
+                                                                 itemBoards: items.map { $0.board }))
+        }
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
@@ -2986,6 +3002,153 @@ func boardPopupNames(boards: [String], itemBoards: [String?]) -> [String] {
         if let board, !names.contains(board) { names.append(board) }
     }
     return names
+}
+
+/// Smart Boards (Dec 10, 2026): automatic board assignment
+/// by source — the same rules the phone implements in
+/// smartboard.ts, ported line-for-line so a clip files
+/// identically on either device. A board name matches on
+/// its CORE name: emoji and symbols are stripped and case
+/// is folded, so the board "Instagram 📸" is the board the
+/// instagram stem matches. The emoji itself never matches
+/// anything — a board named only "📸" keys to empty and is
+/// unmatchable. The matcher only ever names an EXISTING
+/// board; it creates nothing.
+
+/// A board name's match key: emoji/symbols removed, case
+/// folded, whitespace collapsed and trimmed.
+func normalizeBoardKey(_ name: String) -> String {
+    var kept = String.UnicodeScalarView()
+    for scalar in name.unicodeScalars {
+        if CharacterSet.symbols.contains(scalar) { continue }
+        if scalar.properties.isEmojiPresentation { continue }
+        if scalar == "\u{FE0F}" || scalar == "\u{200D}" || scalar == "\u{20E3}" { continue }
+        kept.append(scalar)
+    }
+    let lowered = String(kept).lowercased()
+    return lowered.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+}
+
+private let smartBoardSecondLevelSuffixes: Set<String> = [
+    "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au",
+    "co.nz", "org.nz", "com.br", "co.jp", "ne.jp", "com.cn",
+    "com.tw", "com.hk", "co.in", "com.mx", "com.sg", "co.za",
+    "com.ar", "com.pl",
+]
+
+/// Shorteners / shim hosts whose registrable domain is not
+/// the name a board would carry. Deliberately tiny: only
+/// aliases whose target is unambiguous (t.co is not one —
+/// anything can hide behind it).
+private let smartBoardDomainAliases: [String: String] = [
+    "instagr.am": "instagram",
+    "youtu.be": "youtube",
+    "fb.watch": "facebook",
+]
+
+private let smartBoardHostPrefixes = ["www.", "m.", "mobile.", "l."]
+
+/// The first http(s) URL inside a text, or nil.
+func smartBoardFirstURL(in text: String) -> String? {
+    let https = text.range(of: "https://", options: .caseInsensitive)?.lowerBound
+    let http = text.range(of: "http://", options: .caseInsensitive)?.lowerBound
+    guard let start = [https, http].compactMap({ $0 }).min() else { return nil }
+    let tail = text[start...]
+    let end = tail.firstIndex(where: { $0.isWhitespace || "<>\"')]".contains($0) }) ?? tail.endIndex
+    return String(tail[..<end])
+}
+
+/// The board-facing stem of a URL's host: prefixes stripped
+/// (www., m., and the link-shim l.), the registrable domain
+/// reduced to its distinctive label (instagram.com →
+/// instagram, bbc.co.uk → bbc), aliases resolved.
+func smartBoardDomainStem(_ url: String) -> String? {
+    guard let schemeRange = url.range(of: "://") else { return nil }
+    var host = String(url[schemeRange.upperBound...])
+    if let cut = host.firstIndex(where: { "/?#".contains($0) }) {
+        host = String(host[..<cut])
+    }
+    host = host.lowercased()
+    if let at = host.lastIndex(of: "@") {
+        host = String(host[host.index(after: at)...])
+    }
+    host = host.split(separator: ":").first.map(String.init) ?? host
+    var stripping = true
+    while stripping {
+        stripping = false
+        for prefix in smartBoardHostPrefixes where host.hasPrefix(prefix) {
+            host = String(host.dropFirst(prefix.count))
+            stripping = true
+        }
+    }
+    let labels = host.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+    guard labels.count >= 2 else { return nil }
+    let lastTwo = labels.suffix(2).joined(separator: ".")
+    let registrable = smartBoardSecondLevelSuffixes.contains(lastTwo) && labels.count >= 3
+        ? labels.suffix(3).joined(separator: ".")
+        : lastTwo
+    if let alias = smartBoardDomainAliases[registrable] { return alias }
+    return registrable.split(separator: ".").first.map(String.init)
+}
+
+private let smartBoardIDStopSegments: Set<String> = [
+    "com", "net", "org", "io", "co", "app", "apps", "android", "ios", "mobile", "www",
+]
+
+/// Well-known bundle stems that are not the app's name.
+private let smartBoardAppStemAliases: [String: String] = [
+    "katana": "facebook", // com.facebook.katana
+    "orca": "messenger", // com.facebook.orca
+    "mobilesafari": "safari", // com.apple.mobilesafari
+]
+
+/// Ordered match keys for a clip's source identity: for
+/// each of sourceId then sourceApp, a bundle/package id
+/// first contributes its app stem, then the value's own
+/// normalized form (the whole name for a plain app name).
+func smartBoardSourceKeys(sourceApp: String?, sourceId: String?) -> [String] {
+    var keys: [String] = []
+    func push(_ key: String?) {
+        guard let key, !key.isEmpty, !keys.contains(key) else { return }
+        keys.append(key)
+    }
+    for raw in [sourceId, sourceApp] {
+        guard let raw else { continue }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        if trimmed.contains(".") && !trimmed.contains(" ") {
+            let segments = trimmed.lowercased().split(separator: ".").map(String.init)
+                .filter { !$0.isEmpty && !smartBoardIDStopSegments.contains($0) }
+            if let stem = segments.last {
+                push(smartBoardAppStemAliases[stem] ?? stem)
+            }
+        }
+        push(normalizeBoardKey(trimmed))
+    }
+    return keys
+}
+
+/// The existing board a clip's source names, spelled the
+/// way the board itself is spelled — or nil when no board
+/// matches (or none exists). Signals in order: source app
+/// identity, then the domain stem of the first URL in the
+/// text. First board wins when two boards share a key.
+func smartBoardMatch(sourceApp: String?, sourceId: String?, text: String?, boards: [String]) -> String? {
+    var byKey: [String: String] = [:]
+    for name in boards {
+        let key = normalizeBoardKey(name)
+        if !key.isEmpty && byKey[key] == nil { byKey[key] = name }
+    }
+    if byKey.isEmpty { return nil }
+    var candidates = smartBoardSourceKeys(sourceApp: sourceApp, sourceId: sourceId)
+    if let text, let url = smartBoardFirstURL(in: text),
+       let stem = smartBoardDomainStem(url), !candidates.contains(stem) {
+        candidates.append(stem)
+    }
+    for candidate in candidates {
+        if let hit = byKey[candidate] { return hit }
+    }
+    return nil
 }
 
 /// The app popup's entries below "All apps" (perf audit
