@@ -5848,7 +5848,7 @@ final class BorderlessWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, NSWindowDelegate, URLSessionDownloadDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, NSWindowDelegate, URLSessionDownloadDelegate, NSMenuDelegate {
     static let shared = AppController()
 
     let store = ClipStore()
@@ -6082,6 +6082,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         probeStage("didFinishLaunching-entered")
         NSApp.setActivationPolicy(.accessory)
+        // The application menu bar (Dec 11, 2026, Femi's
+        // ask): built once at launch so it is ready the
+        // moment ClipKeep becomes a regular app while its
+        // UI is open — see refreshActivationPolicy.
+        installMainMenu()
 
         // Purge the retired panel-frame keys (v2.16.0): frame
         // persistence ended in v2.9.1, but existing installs
@@ -6177,6 +6182,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.pollClipboard()
             self?.checkClipboardForOTPCode()
+            // Activation-policy safety net: explicit calls
+            // at open/close make the menu bar appear and
+            // vanish immediately; this half-second sweep
+            // guarantees no missed orderOut path can leave
+            // ClipKeep stuck regular (Dock icon + menus
+            // with no UI) or stuck accessory (UI open, no
+            // menus). The check itself is a few isVisible
+            // reads — free at this cadence.
+            self?.refreshActivationPolicy()
         }
         // Let the system coalesce the poll wakeup with other
         // work — half the interval, the most Timer asks for.
@@ -6311,7 +6325,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             guard let self = self else { return }
             if let w = self.settingsWindow {
                 let f = w.frame
-                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue)"
+                let menuTitles = NSApp.mainMenu?.items.map { $0.title }.joined(separator: "/") ?? "none"
+                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue) menu=\(menuTitles) policy=\(NSApp.activationPolicy().rawValue)"
             } else {
                 self.settingsProbeResult = "settingsWindow is nil after showSettings()"
             }
@@ -7186,6 +7201,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         DispatchQueue.main.asyncAfter(deadline: .now() + (flashed ? 0.18 : 0)) { [weak self] in
             guard let self else { return }
             self.panel.orderOut(nil)
+            // Menu-bar policy (Dec 11, 2026): drop back to
+            // accessory BEFORE handing focus back, so the
+            // previous app reactivates into a clean state
+            // and the synthetic ⌘V (0.12s later) lands in
+            // it, never in ClipKeep's own menus.
+            self.refreshActivationPolicy()
             if trusted {
                 // Hand focus back explicitly (v2.16.5): the
                 // keystroke used to ride on the panel closing
@@ -7267,6 +7288,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         pb.setString(text, forType: .string)
         selfWriteChangeCount = pb.changeCount
         panel.orderOut(nil)
+        refreshActivationPolicy()
         if AXIsProcessTrusted() {
             lastExternalApp?.activate(options: [])
             simulatePaste()
@@ -9106,6 +9128,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // re-hide with it (v2.20.0 round 2).
         revealedSecretIDs.removeAll()
         panel.orderOut(nil)
+        refreshActivationPolicy()
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -12092,6 +12115,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshProtectedList()
         protectedWindow?.center()
         protectedWindow?.makeKeyAndOrderFront(nil)
+        refreshActivationPolicy()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -12648,6 +12672,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         syncSettingsControls()
         settingsWindow?.center()
         settingsWindow?.makeKeyAndOrderFront(nil)
+        refreshActivationPolicy()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -12667,6 +12692,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // byte, so the next open always starts at the
     // passphrase field.
     func windowWillClose(_ notification: Notification) {
+        // Menu-bar policy: the closing window still
+        // reports visible inside willClose, so re-check
+        // on the next runloop turn, once it is gone.
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshActivationPolicy()
+        }
         guard let window = notification.object as? NSWindow,
               window === protectedWindow else { return }
         protectedRelock()
@@ -13615,6 +13646,192 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         protectedCleanupMedia()
     }
 
+
+    // MARK: Application menu bar + activation policy
+    //
+    // Dec 11, 2026 (Femi's ask): "When ClipKeep is open,
+    // [the menu bar] doesn't show up." ClipKeep launches
+    // as an accessory app — menu-bar icon only, no Dock
+    // icon, and macOS never shows its application menus,
+    // even while the panel is key. The fix is the
+    // standard menu-bar-app pattern: a real NSApp.mainMenu
+    // built at launch, plus an activation policy that
+    // follows the UI — .regular while any ClipKeep window
+    // is open (menu bar + Dock icon show, ClipKeep is the
+    // active app), .accessory the moment the last window
+    // closes (back to a quiet menu-bar guest).
+    //
+    // Paste safety: the panel already activated ClipKeep
+    // before this change, and pasteBack/pasteText hand
+    // focus back explicitly (lastExternalApp.activate)
+    // before the synthetic ⌘V fires 0.12s later. The
+    // policy drop is ordered into that same sequence —
+    // orderOut, refreshActivationPolicy, activate
+    // previous app, ⌘V — so the keystroke still lands in
+    // the app underneath. The one visible trade-off:
+    // ClipKeep's Dock icon appears while its UI is open
+    // and disappears when it closes. That is inseparable
+    // from .regular, which is the only policy macOS
+    // shows application menus for.
+    var mainMenuThemeItems: [NSMenuItem] = []
+    var mainMenuPauseItem: NSMenuItem?
+    var mainMenuReduceTransparencyItem: NSMenuItem?
+
+    func refreshActivationPolicy() {
+        let uiOpen = (panel != nil && panel.isVisible)
+            || settingsWindow?.isVisible == true
+            || protectedWindow?.isVisible == true
+            || previewWindow?.isVisible == true
+            || exclusionsWindow?.isVisible == true
+            || snippetSheetWindow?.isVisible == true
+            || NSApp.modalWindow != nil
+        let desired: NSApplication.ActivationPolicy = uiOpen ? .regular : .accessory
+        if NSApp.activationPolicy() != desired {
+            NSApp.setActivationPolicy(desired)
+        }
+    }
+
+    func installMainMenu() {
+        let mainMenu = NSMenu()
+        func topMenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            menu.delegate = self
+            item.submenu = menu
+            mainMenu.addItem(item)
+            return menu
+        }
+        @discardableResult func add(_ menu: NSMenu, _ title: String, _ action: Selector?,
+                  key: String = "", target: AnyObject? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = target
+            menu.addItem(item)
+            return item
+        }
+
+        // ClipKeep menu. About/Settings/Updates/Hide/Quit
+        // mirror every other Mac app; Pause Capture sits
+        // here too because it is an app-level switch.
+        let appMenu = topMenu("ClipKeep")
+        add(appMenu, "About ClipKeep", #selector(showAbout), target: self)
+        appMenu.addItem(.separator())
+        add(appMenu, "Settings…", #selector(showSettings), key: ",", target: self)
+        add(appMenu, "Check for Updates…", #selector(checkForUpdateClicked), target: self)
+        appMenu.addItem(.separator())
+        mainMenuPauseItem = add(appMenu, "Pause Capture", #selector(togglePause), target: self)
+        appMenu.addItem(.separator())
+        add(appMenu, "Hide ClipKeep", #selector(NSApplication.hide(_:)), key: "h")
+        let hideOthers = add(appMenu, "Hide Others",
+                             #selector(NSApplication.hideOtherApplications(_:)), key: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        add(appMenu, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
+        appMenu.addItem(.separator())
+        add(appMenu, "Quit ClipKeep", #selector(quitApp), key: "q", target: self)
+
+        // Edit menu: nil-target standard selectors, so
+        // they route through the responder chain to
+        // whichever text field is editing (panel search,
+        // Settings fields, Protected passphrase, snippet
+        // fill-in) and grey out when nothing can take them.
+        let editMenu = topMenu("Edit")
+        add(editMenu, "Undo", Selector(("undo:")), key: "z")
+        let redo = add(editMenu, "Redo", Selector(("redo:")), key: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        add(editMenu, "Cut", #selector(NSText.cut(_:)), key: "x")
+        add(editMenu, "Copy", #selector(NSText.copy(_:)), key: "c")
+        add(editMenu, "Paste", #selector(NSText.paste(_:)), key: "v")
+        add(editMenu, "Select All", #selector(NSText.selectAll(_:)), key: "a")
+        editMenu.addItem(.separator())
+        add(editMenu, "Find…", #selector(focusPanelSearch), key: "f", target: self)
+
+        // View menu: the panel's own appearance controls,
+        // calling the same actions as the ••• menu and
+        // Settings so the three can never disagree.
+        let viewMenu = topMenu("View")
+        let themeItem = add(viewMenu, "Theme", nil)
+        let themeMenu = NSMenu(title: "Theme")
+        themeMenu.delegate = self
+        mainMenuThemeItems = panelThemes.map { theme in
+            let item = NSMenuItem(title: theme.name, action: #selector(themeChosen(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = theme.id
+            themeMenu.addItem(item)
+            return item
+        }
+        themeItem.submenu = themeMenu
+        mainMenuReduceTransparencyItem = add(viewMenu, "Reduce Transparency",
+                                             #selector(toggleReduceTransparency), target: self)
+        viewMenu.addItem(.separator())
+        add(viewMenu, "Open ClipKeep", #selector(openPanel), target: self)
+        add(viewMenu, "Protected…", #selector(showProtected), target: self)
+
+        // Window menu: registered as NSApp.windowsMenu so
+        // AppKit appends the open-window list itself.
+        let windowMenu = topMenu("Window")
+        add(windowMenu, "Minimize", #selector(NSWindow.performMiniaturize(_:)), key: "m")
+        add(windowMenu, "Zoom", #selector(NSWindow.performZoom(_:)))
+        windowMenu.addItem(.separator())
+        add(windowMenu, "Protected…", #selector(showProtected), target: self)
+        add(windowMenu, "Settings…", #selector(showSettings), target: self)
+        windowMenu.addItem(.separator())
+        add(windowMenu, "Close Window", #selector(NSWindow.performClose(_:)), key: "w")
+        NSApp.windowsMenu = windowMenu
+
+        // Help menu: registered as NSApp.helpMenu.
+        let helpMenu = topMenu("Help")
+        add(helpMenu, "ClipKeep Website", #selector(openClipKeepWebsite), target: self)
+        add(helpMenu, "Privacy Policy", #selector(openPrivacyPolicy), target: self)
+        helpMenu.addItem(.separator())
+        add(helpMenu, "Send Feedback…", #selector(sendFeedback), target: self)
+        NSApp.helpMenu = helpMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // Live state for the menus: theme checkmark, Pause/
+    // Resume wording, Reduce Transparency checkmark —
+    // refreshed as each menu opens, the same rule the
+    // ••• menu follows by rebuilding on every click.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for item in mainMenuThemeItems {
+            item.state = (item.representedObject as? String) == currentTheme.id ? .on : .off
+        }
+        mainMenuPauseItem?.title = capturePaused ? "Resume Capture" : "Pause Capture"
+        mainMenuReduceTransparencyItem?.state =
+            UserDefaults.standard.bool(forKey: "ClipKeepReduceTransparency") ? .on : .off
+    }
+
+    @objc func showAbout() {
+        refreshActivationPolicy()
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    @objc func focusPanelSearch() {
+        if !panel.isVisible { togglePanel() }
+        panel.makeFirstResponder(searchField)
+    }
+
+    @objc func openClipKeepWebsite() {
+        if let url = URL(string: "https://clipkeep.starterdev.com") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func openPrivacyPolicy() {
+        if let url = URL(string: "https://clipkeep.starterdev.com/privacy") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func sendFeedback() {
+        if let url = URL(string: "mailto:clipkeep@starterdev.com?subject=ClipKeep%20feedback") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: Panel toggle + hotkeys
 
     @objc func statusItemClicked() {
@@ -13655,6 +13872,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // Open self-healing.
             applyFixedPanelFrame()
             panel.makeKeyAndOrderFront(nil)
+            refreshActivationPolicy()
             NSApp.activate(ignoringOtherApps: true)
         } else {
             togglePanel()
@@ -13671,6 +13889,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // (v2.20.0 round 2).
             revealedSecretIDs.removeAll()
             panel.orderOut(nil)
+            refreshActivationPolicy()
         } else {
             // Defensive, same rule: a new session starts
             // fully masked, before the feed rebuilds.
@@ -13730,6 +13949,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                     self.refreshList()
                 }
             }
+            refreshActivationPolicy()
             NSApp.activate(ignoringOtherApps: true)
             // v2.16.4: the panel opens with the FEED holding
             // focus, not the search field — Femi reported the
