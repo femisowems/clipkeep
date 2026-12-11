@@ -11850,7 +11850,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     }
 
     // The panel's "•••" menu (built fresh on every click, so the
-    // Pause/Resume label and the limit checkmark are always right).
+    // Pause/Resume label is always right). Grouped slim since
+    // v2.26.0: daily actions only — set-once preferences (History
+    // Limit, Theme, Menu Bar Icon, Reduce Transparency, Reset
+    // Panel Size) live in Settings, and Excluded Apps / Clear
+    // History live in the ClipKeep app menu.
     @objc func showOverflowMenu(_ sender: NSButton) {
         guard let event = NSApp.currentEvent else { return }
         let menu = NSMenu()
@@ -11867,51 +11871,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             menu.addItem(.separator())
         }
         add(capturePaused ? "Resume Capture" : "Pause Capture", #selector(togglePause))
-        add("Check for Updates…", #selector(checkForUpdateClicked))
+        add("Protected…", #selector(showProtected))
+        menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
-        menu.addItem(.separator())
-        let limitItem = NSMenuItem(title: "History Limit", action: nil, keyEquivalent: "")
-        let limitMenu = NSMenu()
-        for (title, value) in [("200 clips", 200), ("500 clips", 500), ("1000 clips", 1000), ("No limit", 0)] {
-            let mi = NSMenuItem(title: title, action: #selector(limitChosen(_:)), keyEquivalent: "")
-            mi.target = self
-            mi.representedObject = value
-            mi.state = store.historyLimit == value ? .on : .off
-            limitMenu.addItem(mi)
-        }
-        limitItem.submenu = limitMenu
-        menu.addItem(limitItem)
-        let themeItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
-        let themeMenu = NSMenu()
-        for theme in panelThemes {
-            let mi = NSMenuItem(title: theme.name, action: #selector(themeChosen(_:)), keyEquivalent: "")
-            mi.target = self
-            mi.representedObject = theme.id
-            mi.state = currentTheme.id == theme.id ? .on : .off
-            themeMenu.addItem(mi)
-        }
-        themeItem.submenu = themeMenu
-        menu.addItem(themeItem)
-        let iconItem = NSMenuItem(title: "Menu Bar Icon", action: nil, keyEquivalent: "")
-        let iconMenu = NSMenu()
-        for (title, id) in Self.menuBarIconStyles {
-            let mi = NSMenuItem(title: title, action: #selector(menuBarIconChosen(_:)), keyEquivalent: "")
-            mi.target = self
-            mi.representedObject = id
-            mi.state = menuBarIconStyle == id ? .on : .off
-            iconMenu.addItem(mi)
-        }
-        iconItem.submenu = iconMenu
-        menu.addItem(iconItem)
-        let rtItem = NSMenuItem(title: "Reduce Transparency", action: #selector(toggleReduceTransparency), keyEquivalent: "")
-        rtItem.target = self
-        rtItem.state = UserDefaults.standard.bool(forKey: "ClipKeepReduceTransparency") ? .on : .off
-        menu.addItem(rtItem)
-        add("Excluded Apps…", #selector(showExclusions))
-        add("Reset Panel Size", #selector(resetPanelSize))
-        add("Clear History", #selector(clearHistory))
+        add("Check for Updates…", #selector(checkForUpdateClicked))
         menu.addItem(.separator())
         add("Quit ClipKeep", #selector(quitApp))
         NSMenu.popUpContextMenu(menu, with: event, for: sender)
