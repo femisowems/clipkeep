@@ -17,6 +17,10 @@ import CoreImage
 import AuthenticationServices
 import Security
 import AVFoundation
+import CryptoKit
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // MARK: - Model
 
@@ -636,6 +640,22 @@ final class ClipStore {
         // one place detection runs for new clips — gated
         // by the Detect toggle (round 2).
         item.refreshSecretFlag(detectionEnabled: secretDetectionEnabled)
+        // Smart Boards (Dec 10, 2026): a clip born with no
+        // board takes the existing board its source names —
+        // source app / bundle id first, then the domain of a
+        // URL in its text (see smartBoardMatch below). Never
+        // a secret: a boarded clip is a keeper that never
+        // expires, and a secret must not be silently kept.
+        // The board is set before the insert lands, so the
+        // callers' noteSyncMutation carries it out like any
+        // manual filing.
+        if item.board == nil && !item.isSecret {
+            item.board = smartBoardMatch(sourceApp: item.sourceApp,
+                                         sourceId: item.sourceBundleID,
+                                         text: item.text,
+                                         boards: boardPopupNames(boards: boards,
+                                                                 itemBoards: items.map { $0.board }))
+        }
         for old in items where !old.isKeeper && sameContent(old, item) {
             remove(old)
         }
@@ -2984,6 +3004,153 @@ func boardPopupNames(boards: [String], itemBoards: [String?]) -> [String] {
     return names
 }
 
+/// Smart Boards (Dec 10, 2026): automatic board assignment
+/// by source — the same rules the phone implements in
+/// smartboard.ts, ported line-for-line so a clip files
+/// identically on either device. A board name matches on
+/// its CORE name: emoji and symbols are stripped and case
+/// is folded, so the board "Instagram 📸" is the board the
+/// instagram stem matches. The emoji itself never matches
+/// anything — a board named only "📸" keys to empty and is
+/// unmatchable. The matcher only ever names an EXISTING
+/// board; it creates nothing.
+
+/// A board name's match key: emoji/symbols removed, case
+/// folded, whitespace collapsed and trimmed.
+func normalizeBoardKey(_ name: String) -> String {
+    var kept = String.UnicodeScalarView()
+    for scalar in name.unicodeScalars {
+        if CharacterSet.symbols.contains(scalar) { continue }
+        if scalar.properties.isEmojiPresentation { continue }
+        if scalar == "\u{FE0F}" || scalar == "\u{200D}" || scalar == "\u{20E3}" { continue }
+        kept.append(scalar)
+    }
+    let lowered = String(kept).lowercased()
+    return lowered.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+}
+
+private let smartBoardSecondLevelSuffixes: Set<String> = [
+    "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au",
+    "co.nz", "org.nz", "com.br", "co.jp", "ne.jp", "com.cn",
+    "com.tw", "com.hk", "co.in", "com.mx", "com.sg", "co.za",
+    "com.ar", "com.pl",
+]
+
+/// Shorteners / shim hosts whose registrable domain is not
+/// the name a board would carry. Deliberately tiny: only
+/// aliases whose target is unambiguous (t.co is not one —
+/// anything can hide behind it).
+private let smartBoardDomainAliases: [String: String] = [
+    "instagr.am": "instagram",
+    "youtu.be": "youtube",
+    "fb.watch": "facebook",
+]
+
+private let smartBoardHostPrefixes = ["www.", "m.", "mobile.", "l."]
+
+/// The first http(s) URL inside a text, or nil.
+func smartBoardFirstURL(in text: String) -> String? {
+    let https = text.range(of: "https://", options: .caseInsensitive)?.lowerBound
+    let http = text.range(of: "http://", options: .caseInsensitive)?.lowerBound
+    guard let start = [https, http].compactMap({ $0 }).min() else { return nil }
+    let tail = text[start...]
+    let end = tail.firstIndex(where: { $0.isWhitespace || "<>\"')]".contains($0) }) ?? tail.endIndex
+    return String(tail[..<end])
+}
+
+/// The board-facing stem of a URL's host: prefixes stripped
+/// (www., m., and the link-shim l.), the registrable domain
+/// reduced to its distinctive label (instagram.com →
+/// instagram, bbc.co.uk → bbc), aliases resolved.
+func smartBoardDomainStem(_ url: String) -> String? {
+    guard let schemeRange = url.range(of: "://") else { return nil }
+    var host = String(url[schemeRange.upperBound...])
+    if let cut = host.firstIndex(where: { "/?#".contains($0) }) {
+        host = String(host[..<cut])
+    }
+    host = host.lowercased()
+    if let at = host.lastIndex(of: "@") {
+        host = String(host[host.index(after: at)...])
+    }
+    host = host.split(separator: ":").first.map(String.init) ?? host
+    var stripping = true
+    while stripping {
+        stripping = false
+        for prefix in smartBoardHostPrefixes where host.hasPrefix(prefix) {
+            host = String(host.dropFirst(prefix.count))
+            stripping = true
+        }
+    }
+    let labels = host.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+    guard labels.count >= 2 else { return nil }
+    let lastTwo = labels.suffix(2).joined(separator: ".")
+    let registrable = smartBoardSecondLevelSuffixes.contains(lastTwo) && labels.count >= 3
+        ? labels.suffix(3).joined(separator: ".")
+        : lastTwo
+    if let alias = smartBoardDomainAliases[registrable] { return alias }
+    return registrable.split(separator: ".").first.map(String.init)
+}
+
+private let smartBoardIDStopSegments: Set<String> = [
+    "com", "net", "org", "io", "co", "app", "apps", "android", "ios", "mobile", "www",
+]
+
+/// Well-known bundle stems that are not the app's name.
+private let smartBoardAppStemAliases: [String: String] = [
+    "katana": "facebook", // com.facebook.katana
+    "orca": "messenger", // com.facebook.orca
+    "mobilesafari": "safari", // com.apple.mobilesafari
+]
+
+/// Ordered match keys for a clip's source identity: for
+/// each of sourceId then sourceApp, a bundle/package id
+/// first contributes its app stem, then the value's own
+/// normalized form (the whole name for a plain app name).
+func smartBoardSourceKeys(sourceApp: String?, sourceId: String?) -> [String] {
+    var keys: [String] = []
+    func push(_ key: String?) {
+        guard let key, !key.isEmpty, !keys.contains(key) else { return }
+        keys.append(key)
+    }
+    for raw in [sourceId, sourceApp] {
+        guard let raw else { continue }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        if trimmed.contains(".") && !trimmed.contains(" ") {
+            let segments = trimmed.lowercased().split(separator: ".").map(String.init)
+                .filter { !$0.isEmpty && !smartBoardIDStopSegments.contains($0) }
+            if let stem = segments.last {
+                push(smartBoardAppStemAliases[stem] ?? stem)
+            }
+        }
+        push(normalizeBoardKey(trimmed))
+    }
+    return keys
+}
+
+/// The existing board a clip's source names, spelled the
+/// way the board itself is spelled — or nil when no board
+/// matches (or none exists). Signals in order: source app
+/// identity, then the domain stem of the first URL in the
+/// text. First board wins when two boards share a key.
+func smartBoardMatch(sourceApp: String?, sourceId: String?, text: String?, boards: [String]) -> String? {
+    var byKey: [String: String] = [:]
+    for name in boards {
+        let key = normalizeBoardKey(name)
+        if !key.isEmpty && byKey[key] == nil { byKey[key] = name }
+    }
+    if byKey.isEmpty { return nil }
+    var candidates = smartBoardSourceKeys(sourceApp: sourceApp, sourceId: sourceId)
+    if let text, let url = smartBoardFirstURL(in: text),
+       let stem = smartBoardDomainStem(url), !candidates.contains(stem) {
+        candidates.append(stem)
+    }
+    for candidate in candidates {
+        if let hit = byKey[candidate] { return hit }
+    }
+    return nil
+}
+
 /// The app popup's entries below "All apps" (perf audit
 /// F3): the distinct source apps across the history,
 /// sorted. Like the board list, this is the menu's whole
@@ -3699,6 +3866,11 @@ struct SyncFileRef: Codable, Equatable {
     var name: String
     var size: Int
     var bytesSynced: Bool
+    // Protected video/document clips carry the PLAINTEXT
+    // digest here (inside the sealed content) so the Mac
+    // can verify decrypted bytes before display. Optional
+    // — ordinary file refs omit it on the wire.
+    var sha256: String? = nil
 }
 
 struct SyncOrigin: Codable, Equatable {
@@ -3710,6 +3882,40 @@ struct SyncOrigin: Codable, Equatable {
 // the two server-stamped fields a pull carries back. Clients
 // never set rev/serverUpdatedAt — they stay nil on the way
 // out, and the synthesized encoder omits nil keys.
+// The encrypted-blob ref inside a protected envelope
+// (Protected rooms): the S3 object holding one clip's
+// image bytes, addressed by the SHA-256 of the CIPHERTEXT
+// (the existing presign route keys objects by hash), with
+// the bytes encrypted exactly like the content JSON —
+// same vault key, this blob's own nonce.
+struct SyncProtectedBlob: Codable, Equatable {
+    var sha256: String
+    var ext: String
+    var size: Int
+    var nonce: String
+}
+
+// A protected clip's envelope (Protected rooms, v1): the
+// ONLY content-bearing part of a protected record on the
+// wire. The record's own content keys (text, linkTitle,
+// image, ocrText, file) stay absent, its kind stays
+// truthful and its board is null; everything real lives
+// in `ct` — AES-256-GCM over the content JSON (see
+// ProtectedContent below), keyed by PBKDF2-HMAC-SHA256 of
+// the vault passphrase with the per-VAULT salt every
+// envelope of one vault shares. `ct` is ciphertext ‖
+// 16-byte tag, base64; the 12-byte nonce travels beside
+// it, also base64.
+struct SyncProtectedEnvelope: Codable, Equatable {
+    var v: Int
+    var room: String        // "sensitive" or "private"
+    var kdfSalt: String
+    var iter: Int
+    var nonce: String
+    var ct: String
+    var blob: SyncProtectedBlob?
+}
+
 struct SyncClipRecord: Codable, Equatable {
     var schema: Int
     var id: String
@@ -3731,6 +3937,12 @@ struct SyncClipRecord: Codable, Equatable {
     // the synthesized encoder leaves it off the wire unless
     // set, so only true ever travels.
     var isSnippet: Bool? = nil
+    // Protected rooms: present ONLY on a protected
+    // record, whose content keys above are then all nil.
+    // Optional with a nil default like isSnippet — older
+    // records omit the key and decode nil, and ordinary
+    // records never carry it on the wire.
+    var protected: SyncProtectedEnvelope? = nil
     var origin: SyncOrigin
     var deleted: Bool
     var rev: Int?
@@ -4131,6 +4343,547 @@ func syncContentType(forExt ext: String) -> String {
     }
 }
 
+// MARK: Protected rooms — vault crypto + store
+//
+// The Mac half of ClipKeep's Protected rooms: two rooms
+// behind one passphrase — Sensitive (text secrets, which
+// expire 24 hours after creation, the lifetime the local
+// secret sweep already uses) and Private (media and
+// files). Both rooms sync fully, but only as envelopes:
+// the wire record carries no content at all, and the
+// content JSON below exists solely as AES-256-GCM
+// plaintext under a key derived from the passphrase.
+// Protected clips NEVER become ClipItems — SyncEngine's
+// pull merge routes them here, to a store of their own
+// beside the history store — so they can never render
+// in the open panel, enter the sync outbox, or be
+// re-pushed as plaintext.
+
+// The decrypted content JSON (the envelope's plaintext):
+// the same content fields a wire record carries, moved
+// inside the encryption. image.sha256 is the PLAINTEXT
+// hash — the content's identity — unlike the envelope
+// blob's, which hashes the ciphertext.
+struct ProtectedContent: Codable, Equatable {
+    var text: String?
+    var linkTitle: String?
+    var ocrText: String?
+    var image: SyncImageRef?
+    var file: SyncFileRef?
+    // Private video/document clips (Dec 10, 2026): the
+    // wire record's kind stays "file" and the blob's ext
+    // stays "bin" — the TRUE kind, name, extension,
+    // duration and plaintext digest ride inside the
+    // encryption, here and in the file ref. All optional
+    // with nil defaults: content written before they
+    // existed (protected images, text) decodes nil, and
+    // the Mac falls back to the refs it already knows.
+    var kind: String? = nil
+    var name: String? = nil
+    var ext: String? = nil
+    var duration: Double? = nil
+    var mimeType: String? = nil
+    var sha256: String? = nil
+}
+
+// The local check value: the encryption of a known
+// constant under the vault key, kept in the protected
+// store's file so a passphrase can be verified even when
+// the vault holds no clips yet (and so a wrong one is
+// refused without touching a real clip). GCM's tag makes
+// the check exact — a wrong key simply fails to open it.
+struct ProtectedCheckValue: Codable, Equatable {
+    var kdfSalt: String
+    var iter: Int
+    var nonce: String
+    var ct: String
+}
+
+let vaultCheckPlaintext = "ClipKeep vault check v1"
+let vaultDefaultIterations = 210000
+
+func vaultHex(_ data: Data) -> String {
+    data.map { String(format: "%02x", $0) }.joined()
+}
+
+func vaultRandomBytes(_ count: Int) -> Data {
+    Data((0..<count).map { _ in UInt8.random(in: UInt8.min ... UInt8.max) })
+}
+
+// HMAC-SHA-256 over the home-grown sha256 above — the
+// fallback PBKDF2's building block, and nothing else's.
+func hmacSHA256(key: Data, message: Data) -> Data {
+    var keyBlock = [UInt8](key)
+    if keyBlock.count > 64 { keyBlock = [UInt8](sha256(Data(keyBlock))) }
+    keyBlock += [UInt8](repeating: 0, count: 64 - keyBlock.count)
+    let innerPad = Data(keyBlock.map { $0 ^ 0x36 })
+    let outerPad = Data(keyBlock.map { $0 ^ 0x5c })
+    return sha256(outerPad + sha256(innerPad + message))
+}
+
+// PBKDF2-HMAC-SHA256, one block (the derived key is one
+// SHA-256 wide), pure Swift — the fallback for a build
+// where CommonCrypto is somehow not importable. The
+// primary path below is CommonCrypto's CCKeyDerivationPBKDF;
+// both are pinned to the same shared test vector.
+func pbkdf2SHA256Fallback(passphrase: Data, salt: Data, iterations: Int) -> Data {
+    var firstMessage = salt
+    firstMessage.append(contentsOf: [0, 0, 0, 1])
+    var u = hmacSHA256(key: passphrase, message: firstMessage)
+    var result = [UInt8](u)
+    if iterations > 1 {
+        for _ in 1 ..< iterations {
+            u = hmacSHA256(key: passphrase, message: u)
+            for i in result.indices { result[i] ^= u[i] }
+        }
+    }
+    return Data(result)
+}
+
+// The vault key: PBKDF2-HMAC-SHA256(passphrase UTF-8,
+// salt, iter) → 32 bytes. CommonCrypto does the work —
+// the single-file build has no bridging header, but the
+// SDK's Swift module import needs none.
+func vaultDeriveKey(passphrase: String, salt: Data, iterations: Int) -> Data? {
+    guard iterations > 0, !salt.isEmpty else { return nil }
+    #if canImport(CommonCrypto)
+    let saltBytes = [UInt8](salt)
+    let saltPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: saltBytes.count)
+    saltPtr.initialize(from: saltBytes, count: saltBytes.count)
+    defer {
+        saltPtr.deinitialize(count: saltBytes.count)
+        saltPtr.deallocate()
+    }
+    let derivedPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    defer { derivedPtr.deallocate() }
+    let status = CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
+                                      passphrase, passphrase.utf8.count,
+                                      saltPtr, saltBytes.count,
+                                      CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                      UInt32(iterations),
+                                      derivedPtr, 32)
+    return status == kCCSuccess ? Data(bytes: derivedPtr, count: 32) : nil
+    #else
+    return pbkdf2SHA256Fallback(passphrase: Data(passphrase.utf8), salt: salt,
+                                iterations: iterations)
+    #endif
+}
+
+// AES-256-GCM, the wire's framing: CryptoKit's combined
+// sealed box is nonce ‖ ciphertext ‖ tag, while the wire
+// carries the nonce separately and ct as ciphertext ‖
+// tag — so sealing drops the combined form's first 12
+// bytes, and opening reattaches the nonce in front.
+// Returns the wire ct (ciphertext ‖ tag).
+func vaultEncrypt(key: Data, nonce: Data, plaintext: Data) -> Data? {
+    guard key.count == 32, nonce.count == 12,
+          let gcmNonce = try? AES.GCM.Nonce(data: nonce),
+          let sealed = try? AES.GCM.seal(plaintext, using: SymmetricKey(data: key),
+                                         nonce: gcmNonce),
+          let combined = sealed.combined else { return nil }
+    return Data(combined.dropFirst(12))
+}
+
+// The inverse of vaultEncrypt. A wrong key fails here —
+// GCM's tag check — never silently: callers read nil as
+// "wrong passphrase" (or a corrupt envelope).
+func vaultDecrypt(key: Data, nonce: Data, ciphertext: Data) -> Data? {
+    guard key.count == 32, nonce.count == 12, ciphertext.count >= 16 else { return nil }
+    guard let box = try? AES.GCM.SealedBox(combined: nonce + ciphertext) else { return nil }
+    return try? AES.GCM.open(box, using: SymmetricKey(data: key))
+}
+
+func vaultDecryptContent(envelope: SyncProtectedEnvelope, key: Data) -> ProtectedContent? {
+    guard let nonce = Data(base64Encoded: envelope.nonce),
+          let ct = Data(base64Encoded: envelope.ct),
+          let plain = vaultDecrypt(key: key, nonce: nonce, ciphertext: ct) else { return nil }
+    return try? JSONDecoder().decode(ProtectedContent.self, from: plain)
+}
+
+// What a protected clip's blob holds, for the gated
+// view's rendering (pure — covered by tests.swift).
+// Private video/document records arrive as wire kind
+// "file" with blob ext "bin" — deliberately uninformative
+// outside the seal — so the content's own kind/ext/name
+// are the strongest signals, then its MIME type, then
+// the record kind and refs. The blob's ext counts only
+// when it isn't "bin" (protected images keep their true
+// image ext). An unknown extension on a non-text clip
+// still classifies as a document — a generic file the
+// user can open in its default app — rather than
+// stranding bytes the Mac cannot name.
+enum ProtectedMediaKind: Equatable {
+    case image
+    case video
+    case document
+    case none
+}
+
+func protectedMediaKind(kind: String, content: ProtectedContent?,
+                        blobExt: String?) -> ProtectedMediaKind {
+    let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp",
+                                  "heic", "heif", "tiff", "tif", "bmp"]
+    let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+    let contentKind = content?.kind?.lowercased()
+    if contentKind == "image" { return .image }
+    if contentKind == "video" { return .video }
+    if contentKind == "document" || contentKind == "file" { return .document }
+    var ext = (content?.ext ?? "").lowercased()
+    if ext.hasPrefix(".") { ext = String(ext.dropFirst()) }
+    if ext.isEmpty, let name = content?.name ?? content?.file?.name {
+        ext = (name as NSString).pathExtension.lowercased()
+    }
+    if ext.isEmpty {
+        let blob = (blobExt ?? "").lowercased()
+        if blob != "bin" { ext = blob }
+    }
+    if imageExts.contains(ext) { return .image }
+    if videoExts.contains(ext) { return .video }
+    if let mime = content?.mimeType?.lowercased() {
+        if mime.hasPrefix("image/") { return .image }
+        if mime.hasPrefix("video/") { return .video }
+        if !mime.isEmpty { return .document }
+    }
+    if kind == "image" || content?.image != nil { return .image }
+    if kind == "video" { return .video }
+    if kind == "file" || content?.file != nil { return .document }
+    if !ext.isEmpty && kind != "text" && kind != "link" && kind != "color" {
+        return .document
+    }
+    return .none
+}
+
+// An extension safe to put on a temp file: short and
+// alphanumeric, or the caller's fallback. The blob's
+// ext comes from another device's record, so it is
+// never trusted as a path component as-is.
+func protectedSafeExtension(_ ext: String?, fallback: String) -> String {
+    var cleaned = (ext ?? "").lowercased()
+    if cleaned.hasPrefix(".") { cleaned = String(cleaned.dropFirst()) }
+    guard !cleaned.isEmpty, cleaned.count <= 10,
+          cleaned.allSatisfy({ $0.isLetter || $0.isNumber }) else { return fallback }
+    return cleaned
+}
+
+// The true file extension for a media clip's temp
+// file (pure — covered by tests.swift): the content's
+// ext field (bare or dotted), else the name's path
+// extension, sanitised either way. Never the blob's
+// ext — that is "bin" for video/documents by design.
+func protectedMediaExtension(content: ProtectedContent?, fallback: String) -> String {
+    if let ext = content?.ext, !ext.isEmpty {
+        return protectedSafeExtension(ext, fallback: fallback)
+    }
+    if let name = content?.name ?? content?.file?.name {
+        return protectedSafeExtension((name as NSString).pathExtension, fallback: fallback)
+    }
+    return fallback
+}
+
+// Decrypt a downloaded blob (pure — covered by
+// tests.swift): the ciphertext must hash to the
+// envelope's address before the key is even tried, so
+// a corrupt or substituted download is refused as
+// corrupt, and a wrong key fails the GCM tag. Nil is
+// never a plaintext fallback — there is none.
+func vaultDecryptBlob(blob: SyncProtectedBlob, key: Data, ciphertext: Data) -> Data? {
+    guard sha256Hex(ciphertext) == blob.sha256.lowercased(),
+          let nonce = Data(base64Encoded: blob.nonce) else { return nil }
+    return vaultDecrypt(key: key, nonce: nonce, ciphertext: ciphertext)
+}
+
+// The plaintext identity check: an image ref's sha256
+// hashes the PLAINTEXT (see ProtectedContent), so
+// decrypted bytes that don't match it are not the
+// clip the envelope describes. Content without an
+// image ref carries no plaintext hash to check — the
+// ciphertext digest and GCM tag already vouched for
+// those bytes.
+func protectedPlaintextDigestMatches(content: ProtectedContent?, plaintext: Data) -> Bool {
+    let expected = content?.image?.sha256 ?? content?.sha256 ?? content?.file?.sha256
+    guard let expected, !expected.isEmpty else { return true }
+    return sha256Hex(plaintext) == expected.lowercased()
+}
+
+// How a protected blob fetch ended, so the gated view
+// can say honestly which sealed state a clip is in.
+enum ProtectedBlobFetchResult {
+    case bytes(Data)     // ciphertext, digest-verified
+    case notUploaded     // the origin device hasn't pushed the bytes yet
+    case corrupt         // bytes arrived but don't hash to the envelope
+    case unavailable     // no answer: offline, signed out, sync off
+}
+
+// Build a check value for a passphrase over a salt: the
+// derived key comes back with it, so a first unlock (or
+// a brand-new vault) can adopt both in one step.
+func vaultMakeCheck(passphrase: String, salt: Data, iterations: Int, nonce: Data)
+    -> (check: ProtectedCheckValue, key: Data)? {
+    guard let key = vaultDeriveKey(passphrase: passphrase, salt: salt, iterations: iterations),
+          let ct = vaultEncrypt(key: key, nonce: nonce,
+                                plaintext: Data(vaultCheckPlaintext.utf8)) else { return nil }
+    return (ProtectedCheckValue(kdfSalt: salt.base64EncodedString(), iter: iterations,
+                                nonce: nonce.base64EncodedString(),
+                                ct: ct.base64EncodedString()), key)
+}
+
+// The derived key when the passphrase opens the check
+// value, nil when it doesn't.
+func vaultVerifyCheck(passphrase: String, check: ProtectedCheckValue) -> Data? {
+    guard let salt = Data(base64Encoded: check.kdfSalt),
+          let nonce = Data(base64Encoded: check.nonce),
+          let ct = Data(base64Encoded: check.ct),
+          let key = vaultDeriveKey(passphrase: passphrase, salt: salt, iterations: check.iter),
+          let plain = vaultDecrypt(key: key, nonce: nonce, ciphertext: ct),
+          String(data: plain, encoding: .utf8) == vaultCheckPlaintext else { return nil }
+    return key
+}
+
+// Verify a passphrase against a real record instead —
+// the first Mac unlock of a vault the phone created,
+// before any local check value exists. Success is a
+// content JSON that opens and decodes; the caller then
+// mints the local check value from this same salt.
+func vaultVerifyAgainstRecord(passphrase: String, envelope: SyncProtectedEnvelope) -> Data? {
+    guard let salt = Data(base64Encoded: envelope.kdfSalt),
+          let key = vaultDeriveKey(passphrase: passphrase, salt: salt,
+                                   iterations: envelope.iter),
+          vaultDecryptContent(envelope: envelope, key: key) != nil else { return nil }
+    return key
+}
+
+// The derived key's Keychain home: one item, raw key
+// bytes, with the same ThisDeviceOnly discipline as
+// AuthKeychain. Written at unlock, cleared at relock —
+// the passphrase gate is the app's promise, so the key
+// never outlives the unlocked window.
+enum VaultKeychain {
+    static let service = "io.starterdev.clipkeep.vault"
+    static let account = "derived-key"
+
+    static func save(_ key: Data) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemUpdate(query as CFDictionary,
+                                   [kSecValueData as String: key] as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = key
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(item as CFDictionary, nil)
+        }
+    }
+
+    static func load() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return data
+    }
+
+    static func clear() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// One held protected clip: identity, timing and room
+// from the wire record, the envelope untouched. The
+// content exists only inside the envelope until the
+// vault is unlocked — this struct is all the locked app
+// ever holds.
+struct ProtectedClip: Codable, Equatable {
+    var id: String
+    var kind: String
+    var room: String
+    var createdAt: Double
+    var updatedAt: Double
+    var envelope: SyncProtectedEnvelope
+    var originDevice: String
+    var deleted: Bool = false
+}
+
+// A locally deleted protected clip awaiting its
+// tombstone push: the identity a content-free delete
+// record is built from, kept until the push is answered.
+struct ProtectedPendingTombstone: Codable, Equatable {
+    var kind: String
+    var createdAt: Double
+    var updatedAt: Double   // the deletion time
+}
+
+struct ProtectedStoreFile: Codable {
+    var clips: [ProtectedClip] = []
+    var check: ProtectedCheckValue? = nil
+    var pendingTombstones: [String: ProtectedPendingTombstone] = [:]
+}
+
+// Where one pulled record goes (pure — covered by
+// tests.swift): a protected record is held here, never
+// in the open history; a tombstone for a held id clears
+// the hold; a record that arrives WITHOUT its envelope
+// for a held id was unprotected on its origin device,
+// so the hold ends and the record flows on normally.
+enum ProtectedRoute: Equatable {
+    case store               // protected: hold it in the protected store
+    case normal              // ordinary record, no hold involved
+    case removeAndNormal     // the hold ends; the record flows on normally
+    case protectedTombstone  // a tombstone for a held id
+    case ordinaryTombstone   // a tombstone for an id never held
+}
+
+func protectedRoute(record: SyncClipRecord, heldIDs: Set<String>) -> ProtectedRoute {
+    if record.deleted {
+        return heldIDs.contains(record.id) ? .protectedTombstone : .ordinaryTombstone
+    }
+    if record.protected != nil { return .store }
+    return heldIDs.contains(record.id) ? .removeAndNormal : .normal
+}
+
+// The Sensitive room's 24-hour expiry (pure — covered by
+// tests.swift): createdAt + 24h, the same lifetime the
+// Mac's detected secrets get from the secret sweep.
+func protectedSensitiveExpired(createdAt: Double, now: Double) -> Bool {
+    now - createdAt > 24 * 60 * 60
+}
+
+// The tombstone push for a protected clip's local
+// delete: identity, timing and origin only — no
+// envelope, no content, exactly like the scrubbed
+// deletes the secret path already sends (v2.20.0).
+func syncProtectedTombstoneRecord(id: String, stone: ProtectedPendingTombstone,
+                                  deviceID: String) -> SyncClipRecord {
+    SyncClipRecord(schema: 1, id: id, kind: stone.kind,
+                   text: nil, linkTitle: nil, image: nil, ocrText: nil, file: nil,
+                   sourceApp: nil, sourceId: nil,
+                   createdAt: stone.createdAt, updatedAt: stone.updatedAt,
+                   pinned: false, board: nil,
+                   origin: SyncOrigin(deviceId: deviceID, platform: "mac"),
+                   deleted: true, rev: nil, serverUpdatedAt: nil)
+}
+
+// The protected store: every protected clip this Mac
+// holds, persisted as one JSON file beside the history
+// store. Writes are small and rare (a pull page, an
+// unlock, a delete), so they are synchronous and atomic
+// — no debounce queue to lose a deletion in.
+final class ProtectedStore {
+    let fileURL: URL
+    private(set) var clipsByID: [String: ProtectedClip] = [:]
+    private(set) var check: ProtectedCheckValue?
+    private(set) var pendingTombstones: [String: ProtectedPendingTombstone] = [:]
+
+    init(directory: URL) {
+        fileURL = directory.appendingPathComponent("protected.json")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        load()
+        purgeExpiredSensitive()
+    }
+
+    convenience init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        self.init(directory: support.appendingPathComponent("ClipKeep", isDirectory: true))
+    }
+
+    // Held clips, newest first — the gated view's order.
+    var clips: [ProtectedClip] { clipsByID.values.sorted { $0.createdAt > $1.createdAt } }
+    var heldIDs: Set<String> { Set(clipsByID.keys) }
+
+    func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let file = try? JSONDecoder().decode(ProtectedStoreFile.self, from: data) else { return }
+        clipsByID = Dictionary(file.clips.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        check = file.check
+        pendingTombstones = file.pendingTombstones
+    }
+
+    func save() {
+        let file = ProtectedStoreFile(clips: clips, check: check, pendingTombstones: pendingTombstones)
+        guard let data = try? JSONEncoder().encode(file) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    func setCheck(_ newCheck: ProtectedCheckValue) {
+        check = newCheck
+        save()
+    }
+
+    // Hold one pulled protected record, last-writer-wins
+    // by updatedAt — the same rule (and the same device-id
+    // tiebreak) the open history's merge runs. True when
+    // the hold actually changed.
+    @discardableResult
+    func upsert(record: SyncClipRecord) -> Bool {
+        guard let envelope = record.protected else { return false }
+        if let existing = clipsByID[record.id],
+           !syncAccepts(incomingUpdatedAt: record.updatedAt, incomingDevice: record.origin.deviceId,
+                        localUpdatedAt: existing.updatedAt, localDevice: existing.originDevice) {
+            return false
+        }
+        clipsByID[record.id] = ProtectedClip(id: record.id, kind: record.kind, room: envelope.room,
+                                             createdAt: record.createdAt, updatedAt: record.updatedAt,
+                                             envelope: envelope, originDevice: record.origin.deviceId,
+                                             deleted: false)
+        // A live record supersedes a pending local delete
+        // of the same id — the newer write won.
+        pendingTombstones.removeValue(forKey: record.id)
+        save()
+        return true
+    }
+
+    // End the hold on one id (a tombstone arrived, or the
+    // clip was unprotected on its origin device).
+    func remove(id: String) {
+        guard clipsByID.removeValue(forKey: id) != nil else { return }
+        save()
+    }
+
+    // A local delete from the gated view: the clip leaves
+    // the hold now, and its tombstone waits here until a
+    // sync cycle's push is answered for it.
+    func deleteLocally(id: String, at time: Double) {
+        guard let clip = clipsByID.removeValue(forKey: id) else { return }
+        pendingTombstones[id] = ProtectedPendingTombstone(kind: clip.kind,
+                                                          createdAt: clip.createdAt,
+                                                          updatedAt: time)
+        save()
+    }
+
+    func clearPendingTombstone(id: String) {
+        guard pendingTombstones.removeValue(forKey: id) != nil else { return }
+        save()
+    }
+
+    // The Sensitive room's expiry, enforced locally:
+    // a sensitive clip older than 24 hours leaves the
+    // hold. (Its cloud copy is the server's retention
+    // problem; locally it simply stops existing, exactly
+    // like a detected secret ageing out of the history.)
+    @discardableResult
+    func purgeExpiredSensitive(now: Double = Date().timeIntervalSince1970) -> Int {
+        let doomed = clipsByID.values
+            .filter { $0.room == "sensitive" && protectedSensitiveExpired(createdAt: $0.createdAt, now: now) }
+            .map { $0.id }
+        for id in doomed { clipsByID.removeValue(forKey: id) }
+        if !doomed.isEmpty { save() }
+        return doomed.count
+    }
+}
+
 final class SyncEngine {
     enum State: Equatable {
         case idle            // up to date (or never run)
@@ -4496,7 +5249,43 @@ final class SyncEngine {
         var changed = false
         var insertedAny = false
         var pageIndex = PullPageIndex()
+        // The Sensitive room's 24-hour expiry is enforced
+        // on every page (Protected rooms): an expired held
+        // clip leaves before the page's records land.
+        app.protectedStore.purgeExpiredSensitive()
         for record in page.items {
+            // Protected rooms intercept, BEFORE any ClipItem
+            // conversion: a protected record must never
+            // become a ClipItem, never render in the open
+            // panel and never enter the outbox — it is held
+            // in the protected store, envelope untouched.
+            switch protectedRoute(record: record, heldIDs: app.protectedStore.heldIDs) {
+            case .protectedTombstone:
+                // Already the server's state: acknowledge it
+                // locally, exactly like an ordinary tombstone,
+                // and end the hold.
+                acct.ackedTombstones[record.id] = record.updatedAt
+                app.protectedStore.remove(id: record.id)
+                app.protectedStore.clearPendingTombstone(id: record.id)
+                continue
+            case .store:
+                if app.protectedStore.upsert(record: record) { changed = true }
+                // An id that somehow also lives in the open
+                // history leaves it — protected wins.
+                if pageIndex.index(of: record.id, in: app.store.items) != nil {
+                    app.store.items.removeAll { $0.id == record.id }
+                    pageIndex.noteRemoval()
+                    changed = true
+                }
+                continue
+            case .removeAndNormal:
+                // Unprotected on its origin device: the hold
+                // ends and the record flows on through the
+                // ordinary path below.
+                app.protectedStore.remove(id: record.id)
+            case .normal, .ordinaryTombstone:
+                break
+            }
             if record.deleted {
                 // Already the server's state: acknowledge it
                 // locally so the push sweep never re-sends it.
@@ -4594,7 +5383,10 @@ final class SyncEngine {
         }
         saveStoredAccount(acct)
         guard let batch = syncBatches(acct.outbox).first, !batch.isEmpty else {
-            finishCycle(.idle, synced: true)
+            // The ordinary outbox is drained; any protected
+            // deletions still pending ride one last push of
+            // their own before the cycle closes.
+            flushProtectedTombstones(subject: subject)
             return
         }
         preparePushBatch(batch, subject: subject) { [weak self] records in
@@ -4729,13 +5521,21 @@ final class SyncEngine {
                 // keeps the ids and the next trigger retries.
                 self.finishCycle(.offline)
             } else {
-                self.finishCycle(.idle, synced: true)
+                self.flushProtectedTombstones(subject: subject)
             }
         }
     }
 
     private func adoptServerVersion(_ record: SyncClipRecord) {
         guard let app else { return }
+        // Protected rooms: a protected server version is
+        // held, never converted — and any server version
+        // at all ends a hold whose clip it supersedes.
+        if record.protected != nil {
+            app.protectedStore.upsert(record: record)
+            return
+        }
+        app.protectedStore.remove(id: record.id)
         if record.deleted {
             app.store.applyRemoteDeletion(clipItem(from: record))
             return
@@ -4756,6 +5556,66 @@ final class SyncEngine {
                 if a.pinned != b.pinned { return a.pinned && !b.pinned }
                 return a.createdAt > b.createdAt
             }
+        }
+    }
+
+    // MARK: Protected deletions — a parallel tombstone path
+    //
+    // The outbox holds ClipItem ids, and a protected clip
+    // is never a ClipItem, so its deletion rides its own
+    // path: the gated view records the pending tombstone
+    // in the protected store, and a cycle whose ordinary
+    // outbox has drained flushes the pending set as one
+    // push of content-free tombstone records through the
+    // same /sync/push endpoint.
+
+    // The gated view deleted a protected clip locally:
+    // the pending tombstone is already recorded in the
+    // protected store — all the engine owes is a cycle.
+    func noteProtectedDeletion() {
+        scheduleDebouncedSync()
+    }
+
+    private func flushProtectedTombstones(subject: String) {
+        guard cycleIsCurrent else { abortOrphanedCycle(); return }
+        guard let app else { finishCycle(.offline); return }
+        let pending = app.protectedStore.pendingTombstones
+        guard !pending.isEmpty else {
+            finishCycle(.idle, synced: true)
+            return
+        }
+        let records = pending.map { id, stone in
+            syncProtectedTombstoneRecord(id: id, stone: stone, deviceID: app.store.deviceID)
+        }
+        guard let url = URL(string: "\(Self.apiBase)/sync/push") else {
+            finishCycle(.offline)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(SyncPushRequest(clips: records))
+        apiCall(request) { [weak self] data, status in
+            guard let self, let app = self.app else { return }
+            guard self.cycleIsCurrent else { self.abortOrphanedCycle(); return }
+            if status == 401 { self.finishCycle(.signInExpired); return }
+            guard status == 200, let data,
+                  let response = try? JSONDecoder().decode(SyncPushResponse.self, from: data) else {
+                // Unanswered: the pending tombstones stay
+                // recorded and the next cycle retries them.
+                self.finishCycle(.offline)
+                return
+            }
+            for result in response.results {
+                if !result.applied, let current = result.current, current.protected != nil {
+                    // A newer protected version won on the
+                    // server: the clip lives again — hold
+                    // the winning envelope.
+                    app.protectedStore.upsert(record: current)
+                }
+                app.protectedStore.clearPendingTombstone(id: result.id)
+            }
+            self.finishCycle(.idle, synced: true)
         }
     }
 
@@ -4868,6 +5728,36 @@ final class SyncEngine {
         }
     }
 
+    // Fetch one protected clip's encrypted blob: presign
+    // a download by the ciphertext's hash (the same route
+    // image bytes use), pull the bytes, and verify the
+    // digest before handing them over. The bytes stay
+    // ciphertext here — decryption is the gated view's
+    // job, under the unlocked key, and nothing is written
+    // to disk on this path.
+    func fetchProtectedBlob(_ blob: SyncProtectedBlob,
+                            completion: @escaping (ProtectedBlobFetchResult) -> Void) {
+        presign(sha256: blob.sha256, ext: blob.ext, action: "download") { response in
+            guard let response else { completion(.unavailable); return }
+            guard response.exists else { completion(.notUploaded); return }
+            guard let downloadUrl = response.downloadUrl,
+                  let url = URL(string: downloadUrl) else {
+                completion(.unavailable)
+                return
+            }
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                DispatchQueue.main.async {
+                    guard let data else { completion(.unavailable); return }
+                    guard sha256Hex(data) == blob.sha256.lowercased() else {
+                        completion(.corrupt)
+                        return
+                    }
+                    completion(.bytes(data))
+                }
+            }.resume()
+        }
+    }
+
     // MARK: Transport
 
     // One API call with the current ID token. On 401,
@@ -4958,7 +5848,7 @@ final class BorderlessWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, NSWindowDelegate, URLSessionDownloadDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, NSWindowDelegate, URLSessionDownloadDelegate, NSMenuDelegate {
     static let shared = AppController()
 
     let store = ClipStore()
@@ -5033,6 +5923,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // signed in with the toggle on.
     let auth = AuthManager()
     let syncEngine = SyncEngine()
+    // Protected rooms: the held protected clips live in
+    // their own store (never in `store`), and the vault
+    // key lives only here, in memory, while the Protected
+    // window is open — closing it relocks the vault.
+    let protectedStore = ProtectedStore()
+    var protectedWindow: NSWindow?
+    var protectedPassField: NSSecureTextField?
+    var protectedStatusLabel: NSTextField?
+    var protectedListStack: NSStackView?
+    var protectedUnlockButton: NSButton?
+    var protectedLockButton: NSButton?
+    var protectedKey: Data?
+    var protectedClipboardClearWork: DispatchWorkItem?
+    // Decrypted-media state, alive only while unlocked:
+    // rendered image/video views, their players, the
+    // temp files video/document plaintext was written
+    // to, per-clip error/loading states, and the idle
+    // relock timer. protectedCleanupMedia() empties all
+    // of it — and deletes the temp directory — on every
+    // relock path. The generation counter invalidates
+    // blob fetches still in flight when a relock lands,
+    // so a late download can never decrypt into a locked
+    // (or freshly re-unlocked) session.
+    var protectedMediaViews: [String: NSView] = [:]
+    var protectedPlayers: [String: AVPlayer] = [:]
+    var protectedTempFiles: [String: URL] = [:]
+    var protectedTempDir: URL?
+    var protectedMediaErrors: [String: String] = [:]
+    var protectedMediaLoading: Set<String> = []
+    var protectedIdleTimer: Timer?
+    var protectedSessionGeneration = 0
     var syncEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "ClipKeepSyncEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "ClipKeepSyncEnabled") }
@@ -5161,6 +6082,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         probeStage("didFinishLaunching-entered")
         NSApp.setActivationPolicy(.accessory)
+        // The application menu bar (Dec 11, 2026, Femi's
+        // ask): built once at launch so it is ready the
+        // moment ClipKeep becomes a regular app while its
+        // UI is open — see refreshActivationPolicy.
+        installMainMenu()
 
         // Purge the retired panel-frame keys (v2.16.0): frame
         // persistence ended in v2.9.1, but existing installs
@@ -5256,6 +6182,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.pollClipboard()
             self?.checkClipboardForOTPCode()
+            // Activation-policy safety net: explicit calls
+            // at open/close make the menu bar appear and
+            // vanish immediately; this half-second sweep
+            // guarantees no missed orderOut path can leave
+            // ClipKeep stuck regular (Dock icon + menus
+            // with no UI) or stuck accessory (UI open, no
+            // menus). The check itself is a few isVisible
+            // reads — free at this cadence.
+            self?.refreshActivationPolicy()
         }
         // Let the system coalesce the poll wakeup with other
         // work — half the interval, the most Timer asks for.
@@ -5390,7 +6325,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             guard let self = self else { return }
             if let w = self.settingsWindow {
                 let f = w.frame
-                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue)"
+                let menuTitles = NSApp.mainMenu?.items.map { $0.title }.joined(separator: "/") ?? "none"
+                self.settingsProbeResult = "visible=\(w.isVisible) frame=(\(Int(f.origin.x)),\(Int(f.origin.y))) \(Int(f.size.width))x\(Int(f.size.height)) occlusion=\(w.occlusionState.rawValue) menu=\(menuTitles) policy=\(NSApp.activationPolicy().rawValue)"
             } else {
                 self.settingsProbeResult = "settingsWindow is nil after showSettings()"
             }
@@ -6265,6 +7201,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         DispatchQueue.main.asyncAfter(deadline: .now() + (flashed ? 0.18 : 0)) { [weak self] in
             guard let self else { return }
             self.panel.orderOut(nil)
+            // Menu-bar policy (Dec 11, 2026): drop back to
+            // accessory BEFORE handing focus back, so the
+            // previous app reactivates into a clean state
+            // and the synthetic ⌘V (0.12s later) lands in
+            // it, never in ClipKeep's own menus.
+            self.refreshActivationPolicy()
             if trusted {
                 // Hand focus back explicitly (v2.16.5): the
                 // keystroke used to ride on the panel closing
@@ -6346,6 +7288,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         pb.setString(text, forType: .string)
         selfWriteChangeCount = pb.changeCount
         panel.orderOut(nil)
+        refreshActivationPolicy()
         if AXIsProcessTrusted() {
             lastExternalApp?.activate(options: [])
             simulatePaste()
@@ -8185,6 +9128,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         // re-hide with it (v2.20.0 round 2).
         revealedSecretIDs.removeAll()
         panel.orderOut(nil)
+        refreshActivationPolicy()
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -11142,6 +12086,574 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshSettingsExclusionsList()
     }
 
+    // MARK: Protected rooms — the gated view
+    //
+    // One window, two states. Locked, it shows only that
+    // the vault exists and how much it holds — no titles,
+    // no text, nothing decrypted. Unlocked (the passphrase
+    // opened the check value, or a held record when no
+    // check value exists yet), the two rooms list their
+    // clips decrypted: text readable and copyable (the
+    // clipboard clears itself about a minute later, the
+    // phone's rule), private images rendered in memory,
+    // private video played and documents opened from a
+    // protected temp directory on explicit request.
+    // Deleting removes the clip locally and files its
+    // tombstone push with the sync engine. Closing the
+    // window — or five idle minutes — relocks and wipes
+    // every decrypted byte from memory and disk (see
+    // protectedRelock).
+
+    @objc func showProtected() {
+        if protectedWindow == nil { buildProtectedWindow() }
+        // While locked, any protected temp directory on
+        // disk is a leftover from a crash or force-quit —
+        // the live session's directory exists only while
+        // unlocked. Sweep it before anything is shown.
+        if protectedKey == nil { protectedSweepStaleTempDirs() }
+        protectedStore.purgeExpiredSensitive()
+        refreshProtectedList()
+        protectedWindow?.center()
+        protectedWindow?.makeKeyAndOrderFront(nil)
+        refreshActivationPolicy()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func buildProtectedWindow() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 480),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "Protected"
+        // Keep the window out of screenshots and screen
+        // sharing/recordings. macOS has no FLAG_SECURE
+        // equivalent — this excludes the window from
+        // capture APIs, nothing stops a camera — but it
+        // is the strongest posture the platform offers.
+        window.sharingType = .none
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.contentMinSize = NSSize(width: 560, height: 480)
+        window.contentMaxSize = NSSize(width: 560, height: 480)
+        window.delegate = self
+        let content = NSView()
+        window.contentView = content
+
+        let status = NSTextField(labelWithString: "")
+        status.font = NSFont.systemFont(ofSize: 12)
+        status.textColor = .secondaryLabelColor
+        status.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(status)
+        protectedStatusLabel = status
+
+        let passField = NSSecureTextField()
+        passField.placeholderString = "Vault passphrase"
+        passField.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(passField)
+        protectedPassField = passField
+
+        let unlock = NSButton(title: "Unlock", target: self, action: #selector(protectedUnlockClicked))
+        unlock.bezelStyle = .rounded
+        unlock.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(unlock)
+        protectedUnlockButton = unlock
+
+        let lock = NSButton(title: "Lock", target: self, action: #selector(protectedLockClicked))
+        lock.bezelStyle = .rounded
+        lock.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(lock)
+        protectedLockButton = lock
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        let clipView = FlippedView()
+        clipView.addSubview(stack)
+        scroll.documentView = clipView
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: clipView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: clipView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: clipView.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: clipView.bottomAnchor, constant: -8),
+            clipView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+        ])
+        content.addSubview(scroll)
+        protectedListStack = stack
+
+        NSLayoutConstraint.activate([
+            status.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            status.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            status.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            passField.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 8),
+            passField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            unlock.leadingAnchor.constraint(equalTo: passField.trailingAnchor, constant: 8),
+            unlock.centerYAnchor.constraint(equalTo: passField.centerYAnchor),
+            lock.leadingAnchor.constraint(equalTo: unlock.trailingAnchor, constant: 8),
+            lock.centerYAnchor.constraint(equalTo: passField.centerYAnchor),
+            lock.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            scroll.topAnchor.constraint(equalTo: passField.bottomAnchor, constant: 10),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
+        ])
+        protectedWindow = window
+    }
+
+    @objc func protectedUnlockClicked() {
+        guard let pass = protectedPassField?.stringValue, !pass.isEmpty else { return }
+        protectedStore.purgeExpiredSensitive()
+        var key: Data?
+        if let check = protectedStore.check {
+            key = vaultVerifyCheck(passphrase: pass, check: check)
+        } else if let any = protectedStore.clips.first {
+            // A vault the phone created, opened here for
+            // the first time: verify against a real record,
+            // then mint the local check value from its salt
+            // so later unlocks need no clips at all.
+            key = vaultVerifyAgainstRecord(passphrase: pass, envelope: any.envelope)
+            if key != nil, let salt = Data(base64Encoded: any.envelope.kdfSalt),
+               let made = vaultMakeCheck(passphrase: pass, salt: salt,
+                                         iterations: any.envelope.iter,
+                                         nonce: vaultRandomBytes(12)) {
+                protectedStore.setCheck(made.check)
+            }
+        } else {
+            // No check value and no clips: this passphrase
+            // SETS the vault — a fresh salt and check value
+            // are created for it.
+            if let made = vaultMakeCheck(passphrase: pass, salt: vaultRandomBytes(16),
+                                         iterations: vaultDefaultIterations,
+                                         nonce: vaultRandomBytes(12)) {
+                protectedStore.setCheck(made.check)
+                key = made.key
+            }
+        }
+        guard let unlockedKey = key else {
+            protectedStatusLabel?.stringValue = "That passphrase didn't unlock the vault."
+            return
+        }
+        protectedKey = unlockedKey
+        protectedSessionGeneration += 1
+        VaultKeychain.save(unlockedKey)
+        protectedPassField?.stringValue = ""
+        protectedResetIdleTimer()
+        refreshProtectedList()
+    }
+
+    @objc func protectedLockClicked() {
+        protectedRelock()
+    }
+
+    // The one relock path — Lock button, window close,
+    // idle timeout: the key goes (memory and Keychain),
+    // decrypted media is wiped, in-flight fetches are
+    // invalidated, and the list falls back to counts only.
+    func protectedRelock() {
+        protectedSessionGeneration += 1
+        protectedKey = nil
+        VaultKeychain.clear()
+        protectedPassField?.stringValue = ""
+        protectedIdleTimer?.invalidate()
+        protectedIdleTimer = nil
+        protectedCleanupMedia()
+        refreshProtectedList()
+    }
+
+    // Wipe every decrypted-media trace: players paused
+    // and released, rendered views dropped, the temp
+    // directory (video/document plaintext) deleted whole.
+    func protectedCleanupMedia() {
+        for player in protectedPlayers.values { player.pause() }
+        protectedPlayers = [:]
+        protectedMediaViews = [:]
+        protectedTempFiles = [:]
+        protectedMediaErrors = [:]
+        protectedMediaLoading = []
+        if let dir = protectedTempDir {
+            try? FileManager.default.removeItem(at: dir)
+            protectedTempDir = nil
+        }
+    }
+
+    // Five idle minutes relocks the vault. Reset by
+    // unlocking and by every action inside the window.
+    func protectedResetIdleTimer() {
+        protectedIdleTimer?.invalidate()
+        protectedIdleTimer = nil
+        guard protectedKey != nil else { return }
+        protectedIdleTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+            self?.protectedRelock()
+        }
+    }
+
+    // Crash leftovers: protected temp directories from a
+    // session that never got to clean up. Only called
+    // while locked, when none of them can be live.
+    func protectedSweepStaleTempDirs() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: tmp, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("ClipKeepProtected-") {
+            try? FileManager.default.removeItem(at: entry)
+        }
+    }
+
+    // The session's protected temp directory, created on
+    // first use: per-user temp location, 0700, random
+    // name. Video/document plaintext lives here and
+    // nowhere else, and only until relock deletes it.
+    func protectedEnsureTempDir() -> URL? {
+        if let dir = protectedTempDir { return dir }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClipKeepProtected-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        protectedTempDir = dir
+        return dir
+    }
+
+    // Write decrypted bytes to a fresh 0600 temp file
+    // under a random name — never the clip's real name,
+    // which is itself decrypted content. The extension
+    // is sanitised (protectedSafeExtension) so the
+    // default app / AVFoundation still recognise it.
+    func protectedWriteTempFile(_ data: Data, ext: String) -> URL? {
+        guard let dir = protectedEnsureTempDir() else { return nil }
+        let url = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        let created = FileManager.default.createFile(
+            atPath: url.path, contents: data,
+            attributes: [.posixPermissions: 0o600])
+        return created ? url : nil
+    }
+
+    func refreshProtectedList() {
+        guard let stack = protectedListStack else { return }
+        for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
+        let clips = protectedStore.clips
+        let sensitiveCount = clips.filter { $0.room == "sensitive" }.count
+        let privateCount = clips.count - sensitiveCount
+        protectedUnlockButton?.isHidden = protectedKey != nil
+        protectedPassField?.isHidden = protectedKey != nil
+        protectedLockButton?.isHidden = protectedKey == nil
+        guard let key = protectedKey else {
+            protectedStatusLabel?.stringValue = clips.isEmpty
+                ? "Locked. The vault is empty — set a passphrase to create it, or clips protected on your phone will appear here once they sync."
+                : "Locked. \(clips.count) protected clips (\(sensitiveCount) sensitive, \(privateCount) private). Enter the vault passphrase to view them."
+            let label = NSTextField(labelWithString: "Nothing is shown while the vault is locked.")
+            label.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(label)
+            return
+        }
+        protectedStatusLabel?.stringValue = "Unlocked. Sensitive clips expire 24 hours after they were created; closing this window, or five idle minutes, locks the vault again."
+        if clips.isEmpty {
+            let label = NSTextField(labelWithString: "The vault is empty.")
+            label.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(label)
+            return
+        }
+        for room in ["sensitive", "private"] {
+            let roomClips = clips.filter { $0.room == room }
+            if roomClips.isEmpty { continue }
+            let header = NSTextField(labelWithString: room == "sensitive" ? "Sensitive" : "Private")
+            header.font = NSFont.boldSystemFont(ofSize: 13)
+            stack.addArrangedSubview(header)
+            for clip in roomClips {
+                stack.addArrangedSubview(protectedRow(for: clip, key: key))
+            }
+        }
+    }
+
+    // One unlocked row: what the clip is, decrypted —
+    // Copy / Delete, and for private media a View / Play
+    // / Open action with the rendered media (or its
+    // honest sealed/error state) below. An envelope that
+    // won't open under the unlocked key (a vault whose
+    // clips came from a different passphrase) shows as
+    // undecryptable rather than pretending to be empty.
+    private func protectedRow(for clip: ProtectedClip, key: Data) -> NSStackView {
+        let container = NSStackView()
+        container.orientation = .vertical
+        container.spacing = 6
+        container.alignment = .leading
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+        let content = vaultDecryptContent(envelope: clip.envelope, key: key)
+        let label = NSTextField(labelWithString: protectedRowTitle(clip: clip, content: content))
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 2
+        row.addArrangedSubview(label)
+        if content?.text != nil {
+            // The text itself is re-decrypted in the action,
+            // never stored on the view.
+            let copy = NSButton(title: "Copy", target: self, action: #selector(protectedCopyClicked(_:)))
+            copy.bezelStyle = .rounded
+            copy.controlSize = .small
+            copy.identifier = NSUserInterfaceItemIdentifier(clip.id)
+            row.addArrangedSubview(copy)
+        }
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        if content != nil, mediaKind != .none, clip.envelope.blob != nil,
+           protectedMediaViews[clip.id] == nil {
+            let title = mediaKind == .image ? "View" : mediaKind == .video ? "Play" : "Open"
+            let action = NSButton(title: title, target: self,
+                                  action: #selector(protectedMediaClicked(_:)))
+            action.bezelStyle = .rounded
+            action.controlSize = .small
+            action.identifier = NSUserInterfaceItemIdentifier(clip.id)
+            action.isEnabled = !protectedMediaLoading.contains(clip.id)
+            row.addArrangedSubview(action)
+        }
+        let delete = NSButton(title: "Delete", target: self, action: #selector(protectedDeleteClicked(_:)))
+        delete.bezelStyle = .rounded
+        delete.controlSize = .small
+        delete.identifier = NSUserInterfaceItemIdentifier(clip.id)
+        row.addArrangedSubview(delete)
+        container.addArrangedSubview(row)
+        if let mediaView = protectedMediaViews[clip.id] {
+            container.addArrangedSubview(mediaView)
+            if protectedPlayers[clip.id] != nil {
+                let playing = (protectedPlayers[clip.id]?.rate ?? 0) != 0
+                let toggle = NSButton(title: playing ? "Pause" : "Play", target: self,
+                                      action: #selector(protectedPlayPauseClicked(_:)))
+                toggle.bezelStyle = .rounded
+                toggle.controlSize = .small
+                toggle.identifier = NSUserInterfaceItemIdentifier(clip.id)
+                container.addArrangedSubview(toggle)
+            }
+        } else if protectedMediaLoading.contains(clip.id) {
+            container.addArrangedSubview(protectedMediaNote("Downloading and decrypting…"))
+        } else if let error = protectedMediaErrors[clip.id] {
+            container.addArrangedSubview(protectedMediaNote(error))
+        } else if content != nil, mediaKind != .none, clip.envelope.blob == nil {
+            container.addArrangedSubview(protectedMediaNote(
+                "🔒 Sealed — this clip's bytes haven't synced to this Mac yet."))
+        }
+        return container
+    }
+
+    private func protectedMediaNote(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 2
+        return label
+    }
+
+    private func protectedRowTitle(clip: ProtectedClip, content: ProtectedContent?) -> String {
+        guard let content else { return "🔒 Couldn't decrypt this clip" }
+        if let text = content.text {
+            let oneLine = text.replacingOccurrences(of: "\n", with: " ")
+            return oneLine.count > 140 ? String(oneLine.prefix(140)) + "…" : oneLine
+        }
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        if mediaKind != .none {
+            let name = content.name ?? content.file?.name ?? content.image?.file ?? "clip"
+            let label = mediaKind == .image ? "Image" : mediaKind == .video ? "Video" : "Document"
+            var title = "\(label) — \(name)"
+            if let width = content.image?.width, let height = content.image?.height {
+                title += " (\(width)×\(height))"
+            }
+            if let duration = content.duration, duration > 0 {
+                title += " · \(Int(duration.rounded()))s"
+            }
+            if let size = content.file?.size {
+                title += " (\(size) bytes)"
+            }
+            return title
+        }
+        if let ocr = content.ocrText, !ocr.isEmpty {
+            return ocr.count > 140 ? String(ocr.prefix(140)) + "…" : ocr
+        }
+        return "\(clip.kind) clip"
+    }
+
+    // View / Play / Open a private media clip: download
+    // the ciphertext by its digest address, verify the
+    // digest, decrypt under the unlocked key, verify the
+    // plaintext digest the content carries, and only
+    // then render. Images stay in memory; video and
+    // documents go to the protected temp directory
+    // (AVFoundation and other apps need a file) and are
+    // deleted on relock. Every failure lands as an
+    // honest sealed/error note on the row — never a
+    // crash, never a plaintext fallback.
+    @objc func protectedMediaClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue, let key = protectedKey,
+              let clip = protectedStore.clipsByID[id],
+              let blob = clip.envelope.blob,
+              let content = vaultDecryptContent(envelope: clip.envelope, key: key)
+        else { return }
+        protectedResetIdleTimer()
+        // A document already decrypted this session just
+        // reopens — no second download, no second copy.
+        if let existing = protectedTempFiles[id],
+           protectedMediaViews[id] == nil,
+           FileManager.default.fileExists(atPath: existing.path) {
+            if !NSWorkspace.shared.open(existing) {
+                protectedMediaErrors[id] = "Couldn't open this document in its default app."
+                refreshProtectedList()
+            }
+            return
+        }
+        guard !protectedMediaLoading.contains(id) else { return }
+        protectedMediaLoading.insert(id)
+        protectedMediaErrors.removeValue(forKey: id)
+        refreshProtectedList()
+        let generation = protectedSessionGeneration
+        syncEngine.fetchProtectedBlob(blob) { [weak self] result in
+            guard let self, generation == self.protectedSessionGeneration,
+                  let currentKey = self.protectedKey else { return }
+            self.protectedMediaLoading.remove(id)
+            switch result {
+            case .notUploaded:
+                self.protectedMediaErrors[id] =
+                    "🔒 Sealed — this clip's bytes haven't finished syncing yet. Try again in a bit."
+            case .corrupt:
+                self.protectedMediaErrors[id] =
+                    "The downloaded bytes don't match this clip's digest, so they weren't decrypted."
+            case .unavailable:
+                self.protectedMediaErrors[id] =
+                    "Couldn't download this clip's bytes — check you're signed in with sync on, then try again."
+            case .bytes(let ciphertext):
+                guard let plaintext = vaultDecryptBlob(blob: blob, key: currentKey,
+                                                       ciphertext: ciphertext) else {
+                    self.protectedMediaErrors[id] =
+                        "Couldn't decrypt this clip's bytes under the unlocked key."
+                    break
+                }
+                guard protectedPlaintextDigestMatches(content: content, plaintext: plaintext) else {
+                    self.protectedMediaErrors[id] =
+                        "The decrypted bytes don't match this clip's digest, so they weren't shown."
+                    break
+                }
+                self.protectedPresentMedia(id: id, clip: clip, content: content,
+                                           plaintext: plaintext)
+            }
+            self.refreshProtectedList()
+        }
+    }
+
+    // Render verified plaintext by kind. Called only
+    // with bytes that passed the ciphertext digest, the
+    // GCM tag and the plaintext digest.
+    private func protectedPresentMedia(id: String, clip: ProtectedClip,
+                                       content: ProtectedContent, plaintext: Data) {
+        let mediaKind = protectedMediaKind(kind: clip.kind, content: content,
+                                           blobExt: clip.envelope.blob?.ext)
+        switch mediaKind {
+        case .image:
+            guard let image = NSImage(data: plaintext) else {
+                protectedMediaErrors[id] = "This clip's bytes decrypted but aren't a readable image."
+                return
+            }
+            let view = NSImageView()
+            view.image = image
+            view.imageScaling = .scaleProportionallyUpOrDown
+            view.imageAlignment = .alignCenter
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.widthAnchor.constraint(equalToConstant: 500),
+                view.heightAnchor.constraint(equalToConstant: 240)
+            ])
+            protectedMediaViews[id] = view
+        case .video:
+            let ext = protectedMediaExtension(content: content, fallback: "mp4")
+            guard let url = protectedWriteTempFile(plaintext, ext: ext) else {
+                protectedMediaErrors[id] = "Couldn't prepare this video for playback."
+                return
+            }
+            protectedTempFiles[id] = url
+            let player = AVPlayer(url: url)
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 280))
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.black.cgColor
+            let playerLayer = AVPlayerLayer(player: player)
+            playerLayer.frame = view.bounds
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            view.layer?.addSublayer(playerLayer)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.widthAnchor.constraint(equalToConstant: 500),
+                view.heightAnchor.constraint(equalToConstant: 280)
+            ])
+            protectedPlayers[id] = player
+            protectedMediaViews[id] = view
+            player.play()
+        case .document, .none:
+            let ext = protectedMediaExtension(content: content, fallback: "bin")
+            guard let url = protectedWriteTempFile(plaintext, ext: ext) else {
+                protectedMediaErrors[id] = "Couldn't prepare this document to open."
+                return
+            }
+            protectedTempFiles[id] = url
+            if !NSWorkspace.shared.open(url) {
+                protectedMediaErrors[id] = "Couldn't open this document in its default app."
+            }
+        }
+    }
+
+    @objc func protectedPlayPauseClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let player = protectedPlayers[id] else { return }
+        protectedResetIdleTimer()
+        if player.rate == 0 { player.play() } else { player.pause() }
+        refreshProtectedList()
+    }
+
+    // Copy a protected text clip, mirroring the phone:
+    // the clipboard clears itself about 60 seconds later
+    // — but only if nothing newer has replaced it since.
+    @objc func protectedCopyClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue, let key = protectedKey,
+              let clip = protectedStore.clipsByID[id],
+              let text = vaultDecryptContent(envelope: clip.envelope, key: key)?.text else { return }
+        protectedResetIdleTimer()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        selfWriteChangeCount = pb.changeCount
+        let writtenChangeCount = pb.changeCount
+        protectedClipboardClearWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard NSPasteboard.general.changeCount == writtenChangeCount else { return }
+            NSPasteboard.general.clearContents()
+            self?.selfWriteChangeCount = NSPasteboard.general.changeCount
+        }
+        protectedClipboardClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
+        flashMenuBar("✓ Copied")
+    }
+
+    @objc func protectedDeleteClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        protectedResetIdleTimer()
+        // Any decrypted rendering of this clip goes now,
+        // temp file included — not at the next relock.
+        protectedPlayers[id]?.pause()
+        protectedPlayers.removeValue(forKey: id)
+        protectedMediaViews.removeValue(forKey: id)
+        if let temp = protectedTempFiles.removeValue(forKey: id) {
+            try? FileManager.default.removeItem(at: temp)
+        }
+        protectedMediaErrors.removeValue(forKey: id)
+        protectedStore.deleteLocally(id: id, at: Date().timeIntervalSince1970)
+        syncEngine.noteProtectedDeletion()
+        refreshProtectedList()
+    }
+
     // MARK: Settings
 
     // One Settings window (roadmap #14, v2.7.0) gathering what
@@ -11160,6 +12672,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         syncSettingsControls()
         settingsWindow?.center()
         settingsWindow?.makeKeyAndOrderFront(nil)
+        refreshActivationPolicy()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -11173,6 +12686,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // shares this delegate with the panel; the panel's own
     // delegate methods guard on the window's identity, and so
     // does this one.)
+    // Protected rooms: closing the Protected window
+    // relocks the vault — the in-memory key goes, and so
+    // does its Keychain copy and every decrypted media
+    // byte, so the next open always starts at the
+    // passphrase field.
+    func windowWillClose(_ notification: Notification) {
+        // Menu-bar policy: the closing window still
+        // reports visible inside willClose, so re-check
+        // on the next runloop turn, once it is gone.
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshActivationPolicy()
+        }
+        guard let window = notification.object as? NSWindow,
+              window === protectedWindow else { return }
+        protectedRelock()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window === settingsWindow else { return }
@@ -12111,6 +13641,280 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     func applicationWillTerminate(_ notification: Notification) {
         store.saveNow()
         syncEngine.persistCachedAccount()
+        // No decrypted media outlives the process: the
+        // protected temp directory goes with it.
+        protectedCleanupMedia()
+    }
+
+
+    // MARK: Application menu bar + activation policy
+    //
+    // Dec 11, 2026 (Femi's ask): "When ClipKeep is open,
+    // [the menu bar] doesn't show up." ClipKeep launches
+    // as an accessory app — menu-bar icon only, no Dock
+    // icon, and macOS never shows its application menus,
+    // even while the panel is key. The fix is the
+    // standard menu-bar-app pattern: a real NSApp.mainMenu
+    // built at launch, plus an activation policy that
+    // follows the UI — .regular while any ClipKeep window
+    // is open (menu bar + Dock icon show, ClipKeep is the
+    // active app), .accessory the moment the last window
+    // closes (back to a quiet menu-bar guest).
+    //
+    // Paste safety: the panel already activated ClipKeep
+    // before this change, and pasteBack/pasteText hand
+    // focus back explicitly (lastExternalApp.activate)
+    // before the synthetic ⌘V fires 0.12s later. The
+    // policy drop is ordered into that same sequence —
+    // orderOut, refreshActivationPolicy, activate
+    // previous app, ⌘V — so the keystroke still lands in
+    // the app underneath. The one visible trade-off:
+    // ClipKeep's Dock icon appears while its UI is open
+    // and disappears when it closes. That is inseparable
+    // from .regular, which is the only policy macOS
+    // shows application menus for.
+    var mainMenuThemeItems: [NSMenuItem] = []
+    var mainMenuPauseItem: NSMenuItem?
+    var mainMenuReduceTransparencyItem: NSMenuItem?
+    var mainMenuSyncNowItem: NSMenuItem?
+    var mainMenuPastePlainItem: NSMenuItem?
+    var mainMenuKindFilterItems: [NSMenuItem] = []
+
+    func refreshActivationPolicy() {
+        let uiOpen = (panel != nil && panel.isVisible)
+            || settingsWindow?.isVisible == true
+            || protectedWindow?.isVisible == true
+            || previewWindow?.isVisible == true
+            || exclusionsWindow?.isVisible == true
+            || snippetSheetWindow?.isVisible == true
+            || NSApp.modalWindow != nil
+        let desired: NSApplication.ActivationPolicy = uiOpen ? .regular : .accessory
+        if NSApp.activationPolicy() != desired {
+            NSApp.setActivationPolicy(desired)
+        }
+    }
+
+    func installMainMenu() {
+        let mainMenu = NSMenu()
+        func topMenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            menu.delegate = self
+            item.submenu = menu
+            mainMenu.addItem(item)
+            return menu
+        }
+        @discardableResult func add(_ menu: NSMenu, _ title: String, _ action: Selector?,
+                  key: String = "", target: AnyObject? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = target
+            menu.addItem(item)
+            return item
+        }
+
+        // ClipKeep menu. About/Settings/Updates/Hide/Quit
+        // mirror every other Mac app; Pause Capture sits
+        // here too because it is an app-level switch.
+        let appMenu = topMenu("ClipKeep")
+        add(appMenu, "About ClipKeep", #selector(showAbout), target: self)
+        appMenu.addItem(.separator())
+        add(appMenu, "Settings…", #selector(showSettings), key: ",", target: self)
+        add(appMenu, "Check for Updates…", #selector(checkForUpdateClicked), target: self)
+        appMenu.addItem(.separator())
+        // Sync Now: the same action as the Sync view's
+        // button; greyed unless signed in with sync on
+        // (validateMenuItem), so it never promises a sync
+        // that cannot run.
+        mainMenuSyncNowItem = add(appMenu, "Sync Now", #selector(syncNowClicked), target: self)
+        appMenu.addItem(.separator())
+        mainMenuPauseItem = add(appMenu, "Pause Capture", #selector(togglePause), target: self)
+        add(appMenu, "Excluded Apps…", #selector(showExclusions), target: self)
+        add(appMenu, "Clear History…", #selector(clearHistory), target: self)
+        appMenu.addItem(.separator())
+        // Services: the HIG-standard submenu, populated by
+        // AppKit from the user's Services preferences.
+        let servicesItem = add(appMenu, "Services", nil)
+        let servicesMenu = NSMenu(title: "Services")
+        servicesItem.submenu = servicesMenu
+        NSApp.servicesMenu = servicesMenu
+        appMenu.addItem(.separator())
+        add(appMenu, "Hide ClipKeep", #selector(NSApplication.hide(_:)), key: "h")
+        let hideOthers = add(appMenu, "Hide Others",
+                             #selector(NSApplication.hideOtherApplications(_:)), key: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        add(appMenu, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
+        appMenu.addItem(.separator())
+        add(appMenu, "Quit ClipKeep", #selector(quitApp), key: "q", target: self)
+
+        // Edit menu: nil-target standard selectors, so
+        // they route through the responder chain to
+        // whichever text field is editing (panel search,
+        // Settings fields, Protected passphrase, snippet
+        // fill-in) and grey out when nothing can take them.
+        let editMenu = topMenu("Edit")
+        add(editMenu, "Undo", Selector(("undo:")), key: "z")
+        let redo = add(editMenu, "Redo", Selector(("redo:")), key: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        add(editMenu, "Cut", #selector(NSText.cut(_:)), key: "x")
+        add(editMenu, "Copy", #selector(NSText.copy(_:)), key: "c")
+        add(editMenu, "Paste", #selector(NSText.paste(_:)), key: "v")
+        add(editMenu, "Select All", #selector(NSText.selectAll(_:)), key: "a")
+        editMenu.addItem(.separator())
+        // Paste Selected Clip as Plain Text: the Transform
+        // menu's Plain, promoted for the keyboard. ⌥⇧⌘V —
+        // ⇧⌘V alone is the global panel hotkey. Enabled
+        // only while the panel is open with a text clip
+        // selected (validateMenuItem).
+        mainMenuPastePlainItem = add(editMenu, "Paste Selected Clip as Plain Text",
+                                     #selector(pasteSelectedClipAsPlainText), key: "v", target: self)
+        mainMenuPastePlainItem?.keyEquivalentModifierMask = [.command, .shift, .option]
+        editMenu.addItem(.separator())
+        add(editMenu, "Find…", #selector(focusPanelSearch), key: "f", target: self)
+
+        // View menu: the panel's own appearance controls,
+        // calling the same actions as the ••• menu and
+        // Settings so the three can never disagree.
+        let viewMenu = topMenu("View")
+        let themeItem = add(viewMenu, "Theme", nil)
+        let themeMenu = NSMenu(title: "Theme")
+        themeMenu.delegate = self
+        mainMenuThemeItems = panelThemes.map { theme in
+            let item = NSMenuItem(title: theme.name, action: #selector(themeChosen(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = theme.id
+            themeMenu.addItem(item)
+            return item
+        }
+        themeItem.submenu = themeMenu
+        mainMenuReduceTransparencyItem = add(viewMenu, "Reduce Transparency",
+                                             #selector(toggleReduceTransparency), target: self)
+        viewMenu.addItem(.separator())
+        // Kind filter: the pill tabs, mirrored — same type
+        // values, same titles, checkmark on the active
+        // one. Choosing here drives the pills (and the
+        // remembered filter); choosing a pill moves the
+        // checkmark, via menuNeedsUpdate.
+        let filterItem = add(viewMenu, "Show", nil)
+        let filterMenu = NSMenu(title: "Show")
+        filterMenu.delegate = self
+        mainMenuKindFilterItems = [
+            ("all", "All"), ("text", "Text"), ("link", "Links"),
+            ("image", "Images"), ("file", "Files"), ("color", "Colours")
+        ].map { type, title in
+            let item = NSMenuItem(title: title, action: #selector(kindFilterChosen(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = type
+            filterMenu.addItem(item)
+            return item
+        }
+        filterItem.submenu = filterMenu
+        viewMenu.addItem(.separator())
+        add(viewMenu, "Show ClipKeep Panel", #selector(openPanel), target: self)
+
+        // Window menu: registered as NSApp.windowsMenu so
+        // AppKit appends the open-window list itself.
+        let windowMenu = topMenu("Window")
+        add(windowMenu, "Minimize", #selector(NSWindow.performMiniaturize(_:)), key: "m")
+        add(windowMenu, "Zoom", #selector(NSWindow.performZoom(_:)))
+        windowMenu.addItem(.separator())
+        add(windowMenu, "Protected…", #selector(showProtected), target: self)
+        windowMenu.addItem(.separator())
+        add(windowMenu, "Close Window", #selector(NSWindow.performClose(_:)), key: "w")
+        NSApp.windowsMenu = windowMenu
+
+        // Help menu: registered as NSApp.helpMenu.
+        let helpMenu = topMenu("Help")
+        add(helpMenu, "ClipKeep Website", #selector(openClipKeepWebsite), target: self)
+        add(helpMenu, "Privacy Policy", #selector(openPrivacyPolicy), target: self)
+        helpMenu.addItem(.separator())
+        add(helpMenu, "Send Feedback…", #selector(sendFeedback), target: self)
+        NSApp.helpMenu = helpMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // Live state for the menus: theme checkmark, Pause/
+    // Resume wording, Reduce Transparency checkmark —
+    // refreshed as each menu opens, the same rule the
+    // ••• menu follows by rebuilding on every click.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for item in mainMenuThemeItems {
+            item.state = (item.representedObject as? String) == currentTheme.id ? .on : .off
+        }
+        mainMenuPauseItem?.title = capturePaused ? "Resume Capture" : "Pause Capture"
+        mainMenuReduceTransparencyItem?.state =
+            UserDefaults.standard.bool(forKey: "ClipKeepReduceTransparency") ? .on : .off
+        let activeType = pillTabs?.selectedType ?? "all"
+        for item in mainMenuKindFilterItems {
+            item.state = (item.representedObject as? String) == activeType ? .on : .off
+        }
+    }
+
+    // Enablement for the two state-dependent items.
+    // AppKit asks the target, so this covers every item
+    // aimed at self; anything not named stays enabled.
+    // The nil-target Edit items validate through the
+    // responder chain and never reach here.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(syncNowClicked):
+            return syncEnabled && auth.session != nil
+        case #selector(pasteSelectedClipAsPlainText):
+            guard panel != nil, panel.isVisible, let item = selectedItem() else { return false }
+            return item.kind == "text" && !(item.text ?? "").isEmpty
+        default:
+            return true
+        }
+    }
+
+    // The Transform menu's Plain for the selected clip:
+    // paste its text with no formatting, exactly as
+    // menuTransformPlain does for a right-clicked card.
+    @objc func pasteSelectedClipAsPlainText() {
+        guard let item = selectedItem(), item.kind == "text", let text = item.text, !text.isEmpty else { return }
+        pasteText(text)
+    }
+
+    // View → Show: drive the pill tabs, then run the
+    // same filterChanged a pill click runs (remembered
+    // filter + feed rebuild), so menu and pills can
+    // never disagree.
+    @objc func kindFilterChosen(_ sender: NSMenuItem) {
+        guard let type = sender.representedObject as? String else { return }
+        pillTabs?.select(type: type, animate: true)
+        filterChanged()
+    }
+
+    @objc func showAbout() {
+        refreshActivationPolicy()
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    @objc func focusPanelSearch() {
+        if !panel.isVisible { togglePanel() }
+        panel.makeFirstResponder(searchField)
+    }
+
+    @objc func openClipKeepWebsite() {
+        if let url = URL(string: "https://clipkeep.starterdev.com") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func openPrivacyPolicy() {
+        if let url = URL(string: "https://clipkeep.starterdev.com/privacy") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func sendFeedback() {
+        if let url = URL(string: "mailto:clipkeep@starterdev.com?subject=ClipKeep%20feedback") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: Panel toggle + hotkeys
@@ -12138,6 +13942,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add(capturePaused ? "Resume Capture" : "Pause Capture", #selector(togglePause))
         add("Check for Updates…", #selector(checkForUpdateClicked))
         add("Settings…", #selector(showSettings))
+        add("Protected…", #selector(showProtected))
         menu.addItem(.separator())
         add("Quit ClipKeep", #selector(quitApp))
         NSMenu.popUpContextMenu(menu, with: event, for: button)
@@ -12152,6 +13957,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // Open self-healing.
             applyFixedPanelFrame()
             panel.makeKeyAndOrderFront(nil)
+            refreshActivationPolicy()
             NSApp.activate(ignoringOtherApps: true)
         } else {
             togglePanel()
@@ -12168,6 +13974,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             // (v2.20.0 round 2).
             revealedSecretIDs.removeAll()
             panel.orderOut(nil)
+            refreshActivationPolicy()
         } else {
             // Defensive, same rule: a new session starts
             // fully masked, before the feed rebuilds.
@@ -12227,6 +14034,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                     self.refreshList()
                 }
             }
+            refreshActivationPolicy()
             NSApp.activate(ignoringOtherApps: true)
             // v2.16.4: the panel opens with the FEED holding
             // focus, not the search field — Femi reported the
