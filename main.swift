@@ -13676,6 +13676,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     var mainMenuThemeItems: [NSMenuItem] = []
     var mainMenuPauseItem: NSMenuItem?
     var mainMenuReduceTransparencyItem: NSMenuItem?
+    var mainMenuSyncNowItem: NSMenuItem?
+    var mainMenuPastePlainItem: NSMenuItem?
+    var mainMenuKindFilterItems: [NSMenuItem] = []
 
     func refreshActivationPolicy() {
         let uiOpen = (panel != nil && panel.isVisible)
@@ -13718,7 +13721,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add(appMenu, "Settings…", #selector(showSettings), key: ",", target: self)
         add(appMenu, "Check for Updates…", #selector(checkForUpdateClicked), target: self)
         appMenu.addItem(.separator())
+        // Sync Now: the same action as the Sync view's
+        // button; greyed unless signed in with sync on
+        // (validateMenuItem), so it never promises a sync
+        // that cannot run.
+        mainMenuSyncNowItem = add(appMenu, "Sync Now", #selector(syncNowClicked), target: self)
+        appMenu.addItem(.separator())
         mainMenuPauseItem = add(appMenu, "Pause Capture", #selector(togglePause), target: self)
+        add(appMenu, "Excluded Apps…", #selector(showExclusions), target: self)
+        add(appMenu, "Clear History…", #selector(clearHistory), target: self)
+        appMenu.addItem(.separator())
+        // Services: the HIG-standard submenu, populated by
+        // AppKit from the user's Services preferences.
+        let servicesItem = add(appMenu, "Services", nil)
+        let servicesMenu = NSMenu(title: "Services")
+        servicesItem.submenu = servicesMenu
+        NSApp.servicesMenu = servicesMenu
         appMenu.addItem(.separator())
         add(appMenu, "Hide ClipKeep", #selector(NSApplication.hide(_:)), key: "h")
         let hideOthers = add(appMenu, "Hide Others",
@@ -13743,6 +13761,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add(editMenu, "Paste", #selector(NSText.paste(_:)), key: "v")
         add(editMenu, "Select All", #selector(NSText.selectAll(_:)), key: "a")
         editMenu.addItem(.separator())
+        // Paste Selected Clip as Plain Text: the Transform
+        // menu's Plain, promoted for the keyboard. ⌥⇧⌘V —
+        // ⇧⌘V alone is the global panel hotkey. Enabled
+        // only while the panel is open with a text clip
+        // selected (validateMenuItem).
+        mainMenuPastePlainItem = add(editMenu, "Paste Selected Clip as Plain Text",
+                                     #selector(pasteSelectedClipAsPlainText), key: "v", target: self)
+        mainMenuPastePlainItem?.keyEquivalentModifierMask = [.command, .shift, .option]
+        editMenu.addItem(.separator())
         add(editMenu, "Find…", #selector(focusPanelSearch), key: "f", target: self)
 
         // View menu: the panel's own appearance controls,
@@ -13764,8 +13791,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         mainMenuReduceTransparencyItem = add(viewMenu, "Reduce Transparency",
                                              #selector(toggleReduceTransparency), target: self)
         viewMenu.addItem(.separator())
-        add(viewMenu, "Open ClipKeep", #selector(openPanel), target: self)
-        add(viewMenu, "Protected…", #selector(showProtected), target: self)
+        // Kind filter: the pill tabs, mirrored — same type
+        // values, same titles, checkmark on the active
+        // one. Choosing here drives the pills (and the
+        // remembered filter); choosing a pill moves the
+        // checkmark, via menuNeedsUpdate.
+        let filterItem = add(viewMenu, "Show", nil)
+        let filterMenu = NSMenu(title: "Show")
+        filterMenu.delegate = self
+        mainMenuKindFilterItems = [
+            ("all", "All"), ("text", "Text"), ("link", "Links"),
+            ("image", "Images"), ("file", "Files"), ("color", "Colours")
+        ].map { type, title in
+            let item = NSMenuItem(title: title, action: #selector(kindFilterChosen(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = type
+            filterMenu.addItem(item)
+            return item
+        }
+        filterItem.submenu = filterMenu
+        viewMenu.addItem(.separator())
+        add(viewMenu, "Show ClipKeep Panel", #selector(openPanel), target: self)
 
         // Window menu: registered as NSApp.windowsMenu so
         // AppKit appends the open-window list itself.
@@ -13774,7 +13821,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         add(windowMenu, "Zoom", #selector(NSWindow.performZoom(_:)))
         windowMenu.addItem(.separator())
         add(windowMenu, "Protected…", #selector(showProtected), target: self)
-        add(windowMenu, "Settings…", #selector(showSettings), target: self)
         windowMenu.addItem(.separator())
         add(windowMenu, "Close Window", #selector(NSWindow.performClose(_:)), key: "w")
         NSApp.windowsMenu = windowMenu
@@ -13801,6 +13847,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         mainMenuPauseItem?.title = capturePaused ? "Resume Capture" : "Pause Capture"
         mainMenuReduceTransparencyItem?.state =
             UserDefaults.standard.bool(forKey: "ClipKeepReduceTransparency") ? .on : .off
+        let activeType = pillTabs?.selectedType ?? "all"
+        for item in mainMenuKindFilterItems {
+            item.state = (item.representedObject as? String) == activeType ? .on : .off
+        }
+    }
+
+    // Enablement for the two state-dependent items.
+    // AppKit asks the target, so this covers every item
+    // aimed at self; anything not named stays enabled.
+    // The nil-target Edit items validate through the
+    // responder chain and never reach here.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(syncNowClicked):
+            return syncEnabled && auth.session != nil
+        case #selector(pasteSelectedClipAsPlainText):
+            guard panel != nil, panel.isVisible, let item = selectedItem() else { return false }
+            return item.kind == "text" && !(item.text ?? "").isEmpty
+        default:
+            return true
+        }
+    }
+
+    // The Transform menu's Plain for the selected clip:
+    // paste its text with no formatting, exactly as
+    // menuTransformPlain does for a right-clicked card.
+    @objc func pasteSelectedClipAsPlainText() {
+        guard let item = selectedItem(), item.kind == "text", let text = item.text, !text.isEmpty else { return }
+        pasteText(text)
+    }
+
+    // View → Show: drive the pill tabs, then run the
+    // same filterChanged a pill click runs (remembered
+    // filter + feed rebuild), so menu and pills can
+    // never disagree.
+    @objc func kindFilterChosen(_ sender: NSMenuItem) {
+        guard let type = sender.representedObject as? String else { return }
+        pillTabs?.select(type: type, animate: true)
+        filterChanged()
     }
 
     @objc func showAbout() {
