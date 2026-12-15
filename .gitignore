@@ -4,3 +4,10 @@ ClipKeep.app/
 *.zip
 # Test-runner build artifact (run-tests.sh).
 .tests-main.swift
+
+# Swift / Xcode packages & build
+.build/
+DerivedData/
+Pods/
+*.xcuserdata
+xcuserdata/
