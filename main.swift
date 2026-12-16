@@ -6540,8 +6540,12 @@ final class DeviceLinkManager {
         guard browser == nil else { return }
         let params = NWParameters()
         params.includePeerToPeer = true
+        // bonjourWithTXTRecord, not bonjour: only the
+        // former delivers TXT metadata (id/name/plat)
+        // with each result.
         let browser = NWBrowser(
-            for: .bonjour(type: linkServiceType, domain: nil), using: params)
+            for: .bonjourWithTXTRecord(type: linkServiceType, domain: nil),
+            using: params)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             var found: [LinkDiscoveredPeer] = []
