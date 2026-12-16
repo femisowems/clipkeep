@@ -2468,31 +2468,31 @@ struct ClipKeepTests {
                    Set(["a", "c", "e", "f"]))
         check("link: older live copy never resurrects a tombstone",
               !linkWantIDs(local: linkLocal, remote: linkRemote).contains("d"))
-        let linkRecord = SyncClipRecord(
+        let linkSampleRecord = SyncClipRecord(
             schema: 1, id: "x", kind: "text", text: "hi", linkTitle: nil,
             image: nil, ocrText: nil, file: nil, sourceApp: nil, sourceId: nil,
             createdAt: 1, updatedAt: 10, pinned: false, board: nil,
             origin: SyncOrigin(deviceId: "dev", platform: "mac"),
             deleted: false, rev: 7, serverUpdatedAt: 99)
-        var linkRecordClean = linkRecord
-        linkRecordClean.rev = nil
-        linkRecordClean.serverUpdatedAt = nil
+        var linkSampleRecordClean = linkSampleRecord
+        linkSampleRecordClean.rev = nil
+        linkSampleRecordClean.serverUpdatedAt = nil
         checkEqual("link: canonical hash ignores server fields",
-                   linkRecordHash(linkRecord), linkRecordHash(linkRecordClean))
+                   linkRecordHash(linkSampleRecord), linkRecordHash(linkSampleRecordClean))
         check("link: apply newer record",
-              linkShouldApply(incoming: linkRecord,
+              linkShouldApply(incoming: linkSampleRecord,
                               local: linkEntry("x", 9, hash: "zz")))
         check("link: refuse older record",
-              !linkShouldApply(incoming: linkRecord,
+              !linkShouldApply(incoming: linkSampleRecord,
                                local: linkEntry("x", 11, hash: "aa")))
         check("link: apply record we do not hold",
-              linkShouldApply(incoming: linkRecord, local: nil))
+              linkShouldApply(incoming: linkSampleRecord, local: nil))
 
         // Canonical JSON hashing (Android canonicalJson):
         // sorted keys at every depth, board:null present,
         // integers without a decimal point, no whitespace.
         checkEqual("link: canonical record JSON",
-                   linkCanonicalRecordData(linkRecord).map {
+                   linkCanonicalRecordData(linkSampleRecord).map {
                        String(decoding: $0, as: UTF8.self)
                    },
                    "{\"board\":null,\"createdAt\":1,\"deleted\":false,\"id\":\"x\",\"kind\":\"text\",\"origin\":{\"deviceId\":\"dev\",\"platform\":\"mac\"},\"pinned\":false,\"schema\":1,\"text\":\"hi\",\"updatedAt\":10}")
@@ -2501,13 +2501,13 @@ struct ClipKeepTests {
                    linkCanonicalJSON(linkNested),
                    "{\"a\":\"x/y\",\"b\":{\"c\":[true,null],\"d\":1}}")
         check("link: wire object carries board null",
-              linkRecordJSONObject(linkRecord)?["board"] is NSNull)
+              linkRecordJSONObject(linkSampleRecord)?["board"] is NSNull)
         check("link: wire object strips server fields",
-              linkRecordJSONObject(linkRecord)?["rev"] == nil)
+              linkRecordJSONObject(linkSampleRecord)?["rev"] == nil)
 
         // Record validation mirroring Android isLinkRecord.
-        check("link: ordinary record valid", linkRecordIsValid(linkRecord))
-        var linkProtectedRecord = linkRecord
+        check("link: ordinary record valid", linkRecordIsValid(linkSampleRecord))
+        var linkProtectedRecord = linkSampleRecord
         linkProtectedRecord.text = nil
         linkProtectedRecord.protected = SyncProtectedEnvelope(
             v: 1, room: "private", kdfSalt: "c2FsdA==", iter: 210000,
@@ -2534,7 +2534,7 @@ struct ClipKeepTests {
                    linkChunks(Array(0 ..< 5), size: 2),
                    [[0, 1], [2, 3], [4]])
         checkEqual("link: record batches cap at 50",
-                   linkRecordBatches(Array(repeating: linkRecord, count: 51))
+                   linkRecordBatches(Array(repeating: linkSampleRecord, count: 51))
                        .map { $0.count },
                    [50, 1])
         checkEqual("link: empty records is one empty batch",
