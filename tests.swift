@@ -10,6 +10,7 @@
 // compile-only CI could not see break. Any failure exits 1
 // and fails the CI run.
 import Foundation
+import CryptoKit
 import AppKit
 
 var totalChecks = 0
@@ -2280,6 +2281,231 @@ struct ClipKeepTests {
         checkEqual("smartboard: insert never moves a manually filed clip",
                    sbStore.items.first { $0.id == "sb-manual" }?.board, "Laptop 💻")
         sbStore.boards = []
+
+
+        // Device linking v1 — shared test vectors
+        // (device-linking-vectors.json; the same fixed
+        // keys/nonces/code are asserted on Android).
+        // A = code shower/listener, B = code enterer.
+        checkEqual("link: word list has 256 words", linkConfirmWordList.count, 256)
+        checkEqual("link: word list words are unique",
+                   Set(linkConfirmWordList).count, 256)
+        let linkAId = LinkIdentity(rawPrivateKey: linkData(fromHex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!)
+        let linkBId = LinkIdentity(rawPrivateKey: linkData(fromHex: "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")!)
+        check("link: vector identities construct", linkAId != nil && linkBId != nil)
+        if let linkAId, let linkBId {
+            checkEqual("link: A identity pubkey", linkHex(linkAId.publicKeyData),
+                       "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+            checkEqual("link: B identity pubkey", linkHex(linkBId.publicKeyData),
+                       "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7")
+            checkEqual("link: A device id", linkAId.deviceID, "56475aa75463474c")
+            checkEqual("link: B device id", linkBId.deviceID, "24f6ed6acbfe1009")
+            let linkAEph = try! Curve25519.KeyAgreement.PrivateKey(
+                rawRepresentation: linkData(fromHex: "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")!)
+            let linkBEph = try! Curve25519.KeyAgreement.PrivateKey(
+                rawRepresentation: linkData(fromHex: "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f")!)
+            checkEqual("link: A ephemeral pubkey",
+                       linkHex(linkAEph.publicKey.rawRepresentation),
+                       "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a")
+            checkEqual("link: B ephemeral pubkey",
+                       linkHex(linkBEph.publicKey.rawRepresentation),
+                       "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f")
+            let linkTranscriptValue = linkTranscript(
+                aIdentityPub: linkAId.publicKeyData,
+                bIdentityPub: linkBId.publicKeyData,
+                aEphemeralPub: linkAEph.publicKey.rawRepresentation,
+                bEphemeralPub: linkBEph.publicKey.rawRepresentation,
+                aNonce: linkData(fromHex: "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")!,
+                bNonce: linkData(fromHex: "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf")!)
+            checkEqual("link: transcript", linkHex(linkTranscriptValue),
+                       "33ac03a88df249a0119a0bd390648a23aeb553b77c8407646a0f74fd695371a8")
+            checkEqual("link: confirm words",
+                       linkConfirmWords(transcript: linkTranscriptValue),
+                       ['cedar', 'floor', 'arch', 'fleece'])
+            let linkShared = linkSharedSecret(
+                ephemeralPrivate: linkAEph,
+                peerEphemeralPub: linkBEph.publicKey.rawRepresentation)
+            checkEqual("link: shared secret", linkShared.map(linkHex),
+                       "d6fb939511b2381bc8599b4b8edc5968829450dfd7a87aebe78a703cd04cd54e")
+            let linkSharedB = linkSharedSecret(
+                ephemeralPrivate: linkBEph,
+                peerEphemeralPub: linkAEph.publicKey.rawRepresentation)
+            checkEqual("link: shared secret agrees both ways",
+                       linkSharedB.map(linkHex), "d6fb939511b2381bc8599b4b8edc5968829450dfd7a87aebe78a703cd04cd54e")
+            if let linkShared {
+                let linkKey = linkSessionKey(sharedSecret: linkShared,
+                                             transcript: linkTranscriptValue)
+                checkEqual("link: session key", linkHex(linkKey),
+                           "8f772eb60fe94e679dcd6709c85d29f117f988f1dbc2bbd01d5e089464283e90")
+                let linkProof = linkCodeProof(code: "ABCDEFGH",
+                                              transcript: linkTranscriptValue)
+                checkEqual("link: code proof", linkHex(linkProof),
+                           "20e6c09ae6b8cd1ded6b7e2e53f4477dd9544a8f54c6f99f4396205569a73ca2")
+                check("link: code proof verifies",
+                      linkCodeProofMatches(proof: linkProof, code: "ABCDEFGH",
+                                           transcript: linkTranscriptValue))
+                check("link: wrong code proof refused",
+                      !linkCodeProofMatches(proof: linkProof, code: "ABCDEFGJ",
+                                            transcript: linkTranscriptValue))
+                checkEqual("link: A confirm signature",
+                           linkAId.sign(linkTranscriptValue).map(linkHex),
+                           "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")
+                checkEqual("link: B confirm signature",
+                           linkBId.sign(linkTranscriptValue).map(linkHex),
+                           "f400ad1c800f9163e78f377fde7e08c00bd6c8a9d3868ffac3f2fd78e9f61e9198c43eb1122b29aa3eaf59f3e81ff0263c0b0dc5354d81e331036b7def816d08")
+                check("link: confirm signature verifies",
+                      LinkIdentity.verify(
+                        signature: linkData(fromHex: "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")!,
+                        message: linkTranscriptValue,
+                        publicKey: linkAId.publicKeyData))
+                check("link: confirm signature refused for other key",
+                      !LinkIdentity.verify(
+                        signature: linkData(fromHex: "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")!,
+                        message: linkTranscriptValue,
+                        publicKey: linkBId.publicKeyData))
+                let linkSealed = linkSealFrame(
+                    plaintext: Data("{"t":"digest","records":[]}".utf8),
+                    sessionKey: linkKey, transcript: linkTranscriptValue,
+                    directionTag: 1, counter: 0)
+                checkEqual("link: sealed frame", linkSealed.map(linkHex),
+                           "00000001000000000000000058fa50f9a5ae8709294d257509607a7c55eaaa67554f423340a6dda1ed115f06bc7bea8eb7c9b713296e69")
+                checkEqual("link: length-prefixed frame",
+                           linkSealed.map { linkHex(linkLengthPrefixed($0)) },
+                           "0000003700000001000000000000000058fa50f9a5ae8709294d257509607a7c55eaaa67554f423340a6dda1ed115f06bc7bea8eb7c9b713296e69")
+                if let linkSealed {
+                    checkEqual("link: frame opens",
+                               linkOpenFrame(sealed: linkSealed, sessionKey: linkKey,
+                                             transcript: linkTranscriptValue,
+                                             directionTag: 1, counter: 0),
+                               Data("{"t":"digest","records":[]}".utf8))
+                    check("link: frame refused at wrong counter (replay)",
+                          linkOpenFrame(sealed: linkSealed, sessionKey: linkKey,
+                                        transcript: linkTranscriptValue,
+                                        directionTag: 1, counter: 1) == nil)
+                    check("link: frame refused in wrong direction (reflection)",
+                          linkOpenFrame(sealed: linkSealed, sessionKey: linkKey,
+                                        transcript: linkTranscriptValue,
+                                        directionTag: 2, counter: 0) == nil)
+                    var linkTampered = linkSealed
+                    linkTampered[linkTampered.count - 1] ^= 0xFF
+                    check("link: tampered frame refused",
+                          linkOpenFrame(sealed: linkTampered, sessionKey: linkKey,
+                                        transcript: linkTranscriptValue,
+                                        directionTag: 1, counter: 0) == nil)
+                }
+            }
+        }
+
+        // Pairing code state machine: expiry, burn after
+        // three wrong tries, single use.
+        checkEqual("link: code normalizes", linkNormalizeCode(" abcd-efgh "), "ABCDEFGH")
+        checkEqual("link: code drops ambiguous chars",
+                   linkNormalizeCode("AB0O1I"), "AB")
+        checkEqual("link: code displays grouped", linkDisplayCode("ABCDEFGH"), "ABCD-EFGH")
+        checkEqual("link: QR payload",
+                   linkQRPayload(code: "ABCDEFGH", deviceID: "abc123"),
+                   "clipkeep://link?code=ABCD-EFGH&id=abc123")
+        checkEqual("link: code from bytes",
+                   linkCode(fromRandomBytes: [0, 1, 2, 3, 4, 5, 6, 7]), "ABCDEFGH")
+        check("link: code bytes can run out",
+              linkCode(fromRandomBytes: [255, 254]) == nil)
+        var linkCodeState = LinkPairingCode(normalized: "ABCDEFGH", now: 1000)
+        checkEqual("link: wrong code, two tries left",
+                   linkCodeState.attempt(proofMatches: false, now: 1001),
+                   .wrong(attemptsLeft: 2))
+        checkEqual("link: wrong code, one try left",
+                   linkCodeState.attempt(proofMatches: false, now: 1002),
+                   .wrong(attemptsLeft: 1))
+        checkEqual("link: third wrong try burns the code",
+                   linkCodeState.attempt(proofMatches: false, now: 1003),
+                   .burned)
+        checkEqual("link: burned code refuses even the right proof",
+                   linkCodeState.attempt(proofMatches: true, now: 1004),
+                   .burned)
+        var linkCodeState2 = LinkPairingCode(normalized: "ABCDEFGH", now: 1000)
+        checkEqual("link: right code accepted inside five minutes",
+                   linkCodeState2.attempt(proofMatches: true, now: 1299),
+                   .accepted)
+        checkEqual("link: code is single use",
+                   linkCodeState2.attempt(proofMatches: true, now: 1300),
+                   .alreadyUsed)
+        var linkCodeState3 = LinkPairingCode(normalized: "ABCDEFGH", now: 1000)
+        checkEqual("link: code expires at five minutes",
+                   linkCodeState3.attempt(proofMatches: true, now: 1300),
+                   .expired)
+
+        // Frame buffer: split chunks, coalesced frames,
+        // oversize refusal.
+        var linkBuffer = LinkFrameBuffer()
+        let linkWire = linkLengthPrefixed(Data("hello".utf8))
+            + linkLengthPrefixed(Data("world!".utf8))
+        checkEqual("link: partial frame yields nothing",
+                   linkBuffer.append(linkWire.prefix(6)).count, 0)
+        let linkFrames = linkBuffer.append(linkWire.dropFirst(6))
+        checkEqual("link: coalesced frames split",
+                   linkFrames, [Data("hello".utf8), Data("world!".utf8)])
+        var linkBigBuffer = LinkFrameBuffer()
+        _ = linkBigBuffer.append(Data([0xFF, 0xFF, 0xFF, 0xFF]))
+        check("link: oversize frame is a violation", linkBigBuffer.violated)
+
+        // Digest diff: LWW, hash tiebreak, tombstones.
+        func linkEntry(_ id: String, _ updated: Double,
+                       deleted: Bool = false, hash: String) -> LinkDigestEntry {
+            LinkDigestEntry(id: id, updatedAt: updated, deleted: deleted, hash: hash)
+        }
+        let linkLocal = [linkEntry("a", 10, hash: "aa"),
+                         linkEntry("b", 10, hash: "bb"),
+                         linkEntry("c", 10, hash: "cc"),
+                         linkEntry("d", 20, deleted: true, hash: "dd")]
+        let linkRemote = [linkEntry("a", 11, hash: "aa"),
+                          linkEntry("b", 9, hash: "zz"),
+                          linkEntry("c", 10, hash: "cd"),
+                          linkEntry("d", 10, hash: "dd"),
+                          linkEntry("e", 1, hash: "ee"),
+                          linkEntry("f", 5, deleted: true, hash: "ff")]
+        checkEqual("link: want = newer, tie-winner, missing, tombstone",
+                   Set(linkWantIDs(local: linkLocal, remote: linkRemote)),
+                   Set(["a", "c", "e", "f"]))
+        check("link: older live copy never resurrects a tombstone",
+              !linkWantIDs(local: linkLocal, remote: linkRemote).contains("d"))
+        let linkRecord = SyncClipRecord(
+            schema: 1, id: "x", kind: "text", text: "hi", linkTitle: nil,
+            image: nil, ocrText: nil, file: nil, sourceApp: nil, sourceId: nil,
+            createdAt: 1, updatedAt: 10, pinned: false, board: nil,
+            origin: SyncOrigin(deviceId: "dev", platform: "mac"),
+            deleted: false, rev: 7, serverUpdatedAt: 99)
+        var linkRecordClean = linkRecord
+        linkRecordClean.rev = nil
+        linkRecordClean.serverUpdatedAt = nil
+        checkEqual("link: canonical hash ignores server fields",
+                   linkRecordHash(linkRecord), linkRecordHash(linkRecordClean))
+        check("link: apply newer record",
+              linkShouldApply(incoming: linkRecord,
+                              local: linkEntry("x", 9, hash: "zz")))
+        check("link: refuse older record",
+              !linkShouldApply(incoming: linkRecord,
+                               local: linkEntry("x", 11, hash: "aa")))
+        check("link: apply record we do not hold",
+              linkShouldApply(incoming: linkRecord, local: nil))
+
+        // Peer store: pin, touch, unpair.
+        let linkDefaults = UserDefaults(suiteName: "clipkeep-link-tests")!
+        linkDefaults.removePersistentDomain(forName: "clipkeep-link-tests")
+        let linkPeers = LinkPeerStore(defaults: linkDefaults)
+        linkPeers.pin(LinkPinnedPeer(deviceID: "peer1", name: "Phone",
+                                     platform: "android", publicKeyB64: "AAAA",
+                                     lastSeen: 1, lastSync: nil))
+        checkEqual("link: peer pinned", linkPeers.peers.count, 1)
+        linkPeers.touch(deviceID: "peer1", synced: 42)
+        checkEqual("link: peer lastSync touched",
+                   linkPeers.peer(deviceID: "peer1")?.lastSync, 42)
+        checkEqual("link: peers persist",
+                   LinkPeerStore(defaults: linkDefaults).peers.count, 1)
+        check("link: unpair removes the pin", linkPeers.unpair(deviceID: "peer1"))
+        checkEqual("link: unpair leaves no peers", linkPeers.peers.count, 0)
+        check("link: unpair of unknown peer is a no-op",
+              !linkPeers.unpair(deviceID: "nope"))
+        linkDefaults.removePersistentDomain(forName: "clipkeep-link-tests")
 
         print("—")
         if failedChecks == 0 {
