@@ -18,6 +18,7 @@ import AuthenticationServices
 import Security
 import AVFoundation
 import CryptoKit
+import Network
 #if canImport(CommonCrypto)
 import CommonCrypto
 #endif
@@ -4714,6 +4715,7 @@ struct ProtectedClip: Codable, Equatable {
     var updatedAt: Double
     var envelope: SyncProtectedEnvelope
     var originDevice: String
+    var originPlatform: String? = nil
     var deleted: Bool = false
 }
 
@@ -4837,6 +4839,7 @@ final class ProtectedStore {
         clipsByID[record.id] = ProtectedClip(id: record.id, kind: record.kind, room: envelope.room,
                                              createdAt: record.createdAt, updatedAt: record.updatedAt,
                                              envelope: envelope, originDevice: record.origin.deviceId,
+                                             originPlatform: record.origin.platform,
                                              deleted: false)
         // A live record supersedes a pending local delete
         // of the same id — the newer write won.
@@ -5737,6 +5740,14 @@ final class SyncEngine {
     // to disk on this path.
     func fetchProtectedBlob(_ blob: SyncProtectedBlob,
                             completion: @escaping (ProtectedBlobFetchResult) -> Void) {
+        // A blob that arrived over a device link is
+        // already on this Mac as ciphertext — no cloud
+        // round trip (and it works signed out).
+        if let local = app?.linkManager.localBlob(hash: blob.sha256),
+           sha256Hex(local) == blob.sha256.lowercased() {
+            completion(.bytes(local))
+            return
+        }
         presign(sha256: blob.sha256, ext: blob.ext, action: "download") { response in
             guard let response else { completion(.unavailable); return }
             guard response.exists else { completion(.notUploaded); return }
@@ -5837,6 +5848,1978 @@ final class SyncEngine {
     }
 }
 
+// MARK: - Device linking (local, no account)
+//
+// Mac half of the device-linking protocol v1
+// (DEVICE-LINKING.md in the repo root; shared test
+// vectors in device-linking-vectors.json). Two ClipKeep
+// devices on the same Wi-Fi pair with a one-time code
+// (QR as a shortcut), pin each other's Ed25519 identity
+// keys, and afterwards sync the whole library — the
+// exact schema:1 records cloud sync carries, Protected
+// sealed envelopes included as ciphertext — directly
+// over TCP. Nothing here touches the cloud account, and
+// the vault passphrase never crosses the link.
+//
+// Pairing security is the KDE Connect model the spike
+// settled on: the code gates the handshake, and BOTH
+// screens show the same four confirmation words (from
+// the handshake transcript) for the user to confirm.
+// That confirmation is what defeats a LAN man-in-the-
+// middle; it is never skipped for a first pairing.
+//
+// The pure pieces (code state machine, transcript /
+// session-key / proof derivation, frame codec, digest
+// diff) are free functions and small structs so
+// tests.swift can pin them against the shared vectors.
+// DeviceLinkManager is transport + state, driven only
+// from AppController on the main queue.
+
+let linkServiceType = "_clipkeep._tcp"
+let linkDefaultPort: UInt16 = 47831
+let linkCodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+let linkCodeLifetime: Double = 5 * 60
+let linkConfirmTimeout: Double = 60
+let linkMaxFrameBytes = 1_048_576
+let linkBlobChunkBytes = 256 * 1024
+
+// The 256 confirmation words, indexed by transcript
+// bytes. Shared verbatim with the other platforms —
+// changing a word breaks pairing confirmation against
+// every already-shipped peer, so this list is frozen.
+let linkConfirmWordList: [String] = [
+    "otter", "badger", "falcon", "heron", "lynx", "marmot", "osprey", "puffin",
+    "quokka", "raven", "sable", "tapir", "urchin", "viper", "walrus", "yak",
+    "zebra", "alpaca", "bison", "cobra", "donkey", "egret", "ferret", "gecko",
+    "hyena", "ibis", "jaguar", "koala", "lemur", "moose", "newt", "ocelot",
+    "amber", "birch", "cedar", "dune", "ember", "fjord", "glacier", "harbor",
+    "island", "juniper", "kelp", "lagoon", "meadow", "nectar", "ocean", "pebble",
+    "quartz", "ridge", "summit", "tundra", "umbra", "valley", "willow", "yarrow",
+    "zephyr", "acorn", "basalt", "canyon", "delta", "eclipse", "fern", "grove",
+    "anchor", "basket", "candle", "domino", "easel", "feather", "goblet", "hammer",
+    "inkwell", "jacket", "kettle", "lantern", "magnet", "needle", "oven", "paddle",
+    "quill", "ribbon", "saddle", "trumpet", "umbrella", "violin", "wagon", "yarn",
+    "zipper", "apron", "button", "compass", "drawer", "envelope", "funnel", "glove",
+    "almond", "basil", "carrot", "dumpling", "elderberry", "fig", "ginger", "hazelnut",
+    "icing", "jalapeno", "kiwi", "lemon", "mango", "nutmeg", "olive", "papaya",
+    "quince", "radish", "sorbet", "tangerine", "vanilla", "waffle", "yam", "zucchini",
+    "apricot", "bagel", "cashew", "date", "espresso", "fennel", "grape", "honeydew",
+    "azure", "bronze", "copper", "denim", "emerald", "flint", "garnet", "honey",
+    "indigo", "jade", "khaki", "lilac", "marble", "nickel", "onyx", "pearl",
+    "ruby", "silver", "topaz", "umber", "violet", "walnut", "yellow", "zinc",
+    "alabaster", "beige", "coral", "diamond", "ebony", "fuchsia", "golden", "ivory",
+    "atlas", "beacon", "comet", "desert", "estuary", "forest", "geyser", "horizon",
+    "isthmus", "jungle", "knoll", "lighthouse", "mesa", "nebula", "oasis", "prairie",
+    "quarry", "reef", "savanna", "temple", "upland", "vortex", "waterfall", "yardang",
+    "zenith", "archipelago", "bayou", "cliff", "grotto", "inlet", "jetty", "crater",
+    "breeze", "cipher", "drift", "echo", "fable", "glimmer", "harvest", "impulse",
+    "journey", "kindle", "lullaby", "mosaic", "nomad", "odyssey", "pioneer", "quest",
+    "riddle", "solace", "tapestry", "voyage", "whisper", "yearning", "aurora", "ballad",
+    "cascade", "daybreak", "emberglow", "firefly", "garden", "hammock", "inkling", "jubilee",
+    "anvil", "bellows", "chisel", "dowel", "etching", "forge", "gimlet", "hinge",
+    "ironwork", "jointer", "kiln", "lathe", "mallet", "notch", "oakum", "plane",
+    "quiver", "rasp", "spindle", "trowel", "utensil", "vise", "wrench", "yardstick",
+    "zither", "awl", "brace", "clamp", "drill", "edger", "fret", "gauge",
+]
+
+// MARK: Identity
+
+func linkDeviceID(forPublicKey publicKey: Data) -> String {
+    String(sha256Hex(publicKey).prefix(16))
+}
+
+func linkHex(_ data: Data) -> String {
+    data.map { String(format: "%02x", $0) }.joined()
+}
+
+func linkData(fromHex hex: String) -> Data? {
+    let chars = Array(hex)
+    guard chars.count % 2 == 0 else { return nil }
+    var out = Data()
+    var i = 0
+    while i < chars.count {
+        guard let byte = UInt8(String(chars[i ... i + 1]), radix: 16) else { return nil }
+        out.append(byte)
+        i += 2
+    }
+    return out
+}
+
+// One device identity: an Ed25519 signing keypair,
+// generated once. The private key's raw representation
+// lives in the Keychain (LinkIdentityKeychain); this
+// struct is the in-memory form.
+struct LinkIdentity {
+    let privateKey: Curve25519.Signing.PrivateKey
+
+    var publicKeyData: Data { privateKey.publicKey.rawRepresentation }
+    var deviceID: String { linkDeviceID(forPublicKey: publicKeyData) }
+
+    init(privateKey: Curve25519.Signing.PrivateKey) {
+        self.privateKey = privateKey
+    }
+
+    init?(rawPrivateKey: Data) {
+        guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: rawPrivateKey)
+        else { return nil }
+        privateKey = key
+    }
+
+    static func generate() -> LinkIdentity {
+        LinkIdentity(privateKey: Curve25519.Signing.PrivateKey())
+    }
+
+    func sign(_ data: Data) -> Data? {
+        try? privateKey.signature(for: data)
+    }
+
+    static func verify(signature: Data, message: Data, publicKey: Data) -> Bool {
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+        else { return false }
+        return key.isValidSignature(signature, for: message)
+    }
+}
+
+// The identity key's Keychain home, mirroring
+// VaultKeychain: one generic-password item, this device
+// only, never synced.
+enum LinkIdentityKeychain {
+    private static let service = "io.starterdev.clipkeep.link-identity"
+    private static let account = "device-identity"
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
+    static func loadOrCreate() -> LinkIdentity {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        if SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           let identity = LinkIdentity(rawPrivateKey: data) {
+            return identity
+        }
+        let identity = LinkIdentity.generate()
+        var item = query
+        item[kSecValueData as String] = identity.privateKey.rawRepresentation
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemDelete(query as CFDictionary)
+        SecItemAdd(item as CFDictionary, nil)
+        return identity
+    }
+}
+
+// A pinned peer: everything remembered about a linked
+// device. The public key is the trust anchor — a peer
+// that cannot sign with the matching private key is
+// not this device, whatever name it advertises.
+struct LinkPinnedPeer: Codable, Equatable {
+    var deviceID: String
+    var name: String
+    var platform: String
+    var publicKeyB64: String
+    var lastSeen: Double
+    var lastSync: Double?
+
+    var publicKeyData: Data? { Data(base64Encoded: publicKeyB64) }
+}
+
+// Pinned peers, persisted as JSON in UserDefaults.
+// Unpairing is purely local: the peer learns on its
+// next failed handshake. There is no server to enforce
+// revocation, and clips already synced stay synced —
+// the Settings copy says so.
+final class LinkPeerStore {
+    private let defaults: UserDefaults
+    private static let key = "ClipKeepLinkedPeersV1"
+    private(set) var peers: [LinkPinnedPeer] = []
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.key),
+           let decoded = try? JSONDecoder().decode([LinkPinnedPeer].self, from: data) {
+            peers = decoded
+        }
+    }
+
+    func peer(deviceID: String) -> LinkPinnedPeer? {
+        peers.first { $0.deviceID == deviceID }
+    }
+
+    func pin(_ peer: LinkPinnedPeer) {
+        peers.removeAll { $0.deviceID == peer.deviceID }
+        peers.append(peer)
+        save()
+    }
+
+    @discardableResult
+    func unpair(deviceID: String) -> Bool {
+        let before = peers.count
+        peers.removeAll { $0.deviceID == deviceID }
+        if peers.count != before { save() }
+        return peers.count != before
+    }
+
+    func touch(deviceID: String, seen: Double? = nil, synced: Double? = nil) {
+        guard let idx = peers.firstIndex(where: { $0.deviceID == deviceID }) else { return }
+        if let seen { peers[idx].lastSeen = seen }
+        if let synced { peers[idx].lastSync = synced }
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(peers) {
+            defaults.set(data, forKey: Self.key)
+        }
+    }
+}
+
+// MARK: Pairing code (pure — covered by tests.swift)
+
+func linkNormalizeCode(_ raw: String) -> String {
+    raw.uppercased().filter { linkCodeAlphabet.contains($0) }
+}
+
+func linkDisplayCode(_ normalized: String) -> String {
+    guard normalized.count == 8 else { return normalized }
+    let mid = normalized.index(normalized.startIndex, offsetBy: 4)
+    return String(normalized[..<mid]) + "-" + String(normalized[mid...])
+}
+
+// Map random bytes to code characters. Bytes at or
+// above the largest multiple of the alphabet size are
+// skipped so every character is equiprobable; the
+// caller supplies more bytes than needed. Returns nil
+// when the bytes run out before 8 characters.
+func linkCode(fromRandomBytes bytes: [UInt8]) -> String? {
+    let alphabet = Array(linkCodeAlphabet)
+    let limit = UInt8(256 - (256 % alphabet.count))
+    var chars: [Character] = []
+    for byte in bytes {
+        if byte >= limit { continue }
+        chars.append(alphabet[Int(byte) % alphabet.count])
+        if chars.count == 8 { return String(chars) }
+    }
+    return nil
+}
+
+func linkGenerateCode() -> String {
+    while true {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if let code = linkCode(fromRandomBytes: bytes) { return code }
+    }
+}
+
+enum LinkCodeAttempt: Equatable {
+    case accepted
+    case wrong(attemptsLeft: Int)
+    case burned
+    case expired
+    case alreadyUsed
+}
+
+// The showing side's code state: single use, five
+// minutes, burned after three wrong proofs. A correct
+// proof consumes it; expiry and burn are terminal.
+struct LinkPairingCode {
+    let normalized: String
+    let expiresAt: Double
+    private(set) var failedAttempts = 0
+    private(set) var consumed = false
+
+    init(normalized: String, now: Double) {
+        self.normalized = normalized
+        expiresAt = now + linkCodeLifetime
+    }
+
+    var isBurned: Bool { failedAttempts >= 3 }
+    func isExpired(now: Double) -> Bool { now >= expiresAt }
+
+    // Judge one entered code. The proof check itself is
+    // cryptographic (linkCodeProofMatches); this state
+    // machine decides what a right or wrong proof means
+    // for the code's remaining life.
+    mutating func attempt(proofMatches: Bool, now: Double) -> LinkCodeAttempt {
+        if consumed { return .alreadyUsed }
+        if isBurned { return .burned }
+        if isExpired(now: now) { return .expired }
+        if proofMatches {
+            consumed = true
+            return .accepted
+        }
+        failedAttempts += 1
+        if isBurned { return .burned }
+        return .wrong(attemptsLeft: 3 - failedAttempts)
+    }
+}
+
+// MARK: Handshake crypto (pure — shared test vectors)
+//
+// Roles are fixed: A shows the code and listens, B
+// enters the code and connects. For a pinned reconnect
+// A is still the listener and B the connector, so the
+// transcript and frame direction tags never depend on
+// who wanted to sync.
+
+func linkTranscript(aIdentityPub: Data, bIdentityPub: Data,
+                    aEphemeralPub: Data, bEphemeralPub: Data,
+                    aNonce: Data, bNonce: Data) -> Data {
+    var material = Data("clipkeep-link-v1".utf8)
+    material.append(aIdentityPub)
+    material.append(bIdentityPub)
+    material.append(aEphemeralPub)
+    material.append(bEphemeralPub)
+    material.append(aNonce)
+    material.append(bNonce)
+    return sha256(material)
+}
+
+func linkConfirmWords(transcript: Data) -> [String] {
+    let bytes = [UInt8](transcript)
+    guard bytes.count >= 4 else { return [] }
+    return (0 ..< 4).map { linkConfirmWordList[Int(bytes[$0])] }
+}
+
+func linkSessionKey(sharedSecret: Data, transcript: Data) -> Data {
+    let key = HKDF<SHA256>.deriveKey(
+        inputKeyMaterial: SymmetricKey(data: sharedSecret),
+        salt: transcript,
+        info: Data("clipkeep-link-session".utf8),
+        outputByteCount: 32)
+    return key.withUnsafeBytes { Data($0) }
+}
+
+func linkSharedSecret(ephemeralPrivate: Curve25519.KeyAgreement.PrivateKey,
+                      peerEphemeralPub: Data) -> Data? {
+    guard let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerEphemeralPub),
+          let shared = try? ephemeralPrivate.sharedSecretFromKeyAgreement(with: peer)
+    else { return nil }
+    return shared.withUnsafeBytes { Data($0) }
+}
+
+func linkCodeProof(code normalized: String, transcript: Data) -> Data {
+    let key = sha256(Data("clipkeep-code:\(normalized)".utf8))
+    let mac = HMAC<SHA256>.authenticationCode(
+        for: transcript, using: SymmetricKey(data: key))
+    return mac.withUnsafeBytes { Data($0) }
+}
+
+func linkCodeProofMatches(proof: Data, code normalized: String,
+                          transcript: Data) -> Bool {
+    let expected = linkCodeProof(code: normalized, transcript: transcript)
+    guard proof.count == expected.count else { return false }
+    // Constant-time compare: the proof is a MAC, but
+    // there is no reason to leak a prefix oracle.
+    var diff: UInt8 = 0
+    for (a, b) in zip(proof, expected) { diff |= a ^ b }
+    return diff == 0
+}
+
+// MARK: Session framing (pure — shared test vectors)
+//
+// Length-prefixed ChaCha20-Poly1305 frames. The nonce
+// is a direction tag (1 = A→B, 2 = B→A) plus a counter,
+// so a frame can never be replayed or reflected; the
+// transcript is the AAD, binding every frame to this
+// handshake. Plaintext is UTF-8 JSON.
+
+func linkFrameNonce(directionTag: UInt32, counter: UInt64) -> Data {
+    var nonce = Data()
+    var tag = directionTag.bigEndian
+    var count = counter.bigEndian
+    withUnsafeBytes(of: &tag) { nonce.append(contentsOf: $0) }
+    withUnsafeBytes(of: &count) { nonce.append(contentsOf: $0) }
+    return nonce
+}
+
+func linkSealFrame(plaintext: Data, sessionKey: Data, transcript: Data,
+                   directionTag: UInt32, counter: UInt64) -> Data? {
+    guard let nonce = try? ChaChaPoly.Nonce(
+        data: linkFrameNonce(directionTag: directionTag, counter: counter)),
+          let box = try? ChaChaPoly.seal(
+            plaintext, using: SymmetricKey(data: sessionKey),
+            nonce: nonce, authenticating: transcript)
+    else { return nil }
+    return box.combined
+}
+
+func linkOpenFrame(sealed: Data, sessionKey: Data, transcript: Data,
+                   directionTag: UInt32, counter: UInt64) -> Data? {
+    guard let box = try? ChaChaPoly.SealedBox(combined: sealed),
+          box.nonce.withUnsafeBytes { Data($0) } == linkFrameNonce(directionTag: directionTag, counter: counter)
+    else { return nil }
+    return try? ChaChaPoly.open(
+        box, using: SymmetricKey(data: sessionKey), authenticating: transcript)
+}
+
+func linkLengthPrefixed(_ payload: Data) -> Data {
+    var out = Data()
+    var length = UInt32(payload.count).bigEndian
+    withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+    out.append(payload)
+    return out
+}
+
+// Incremental length-prefix parser: feed socket chunks,
+// get whole frames back. A length over the cap is a
+// protocol violation — the caller closes the session.
+struct LinkFrameBuffer {
+    private var buffer = Data()
+    private(set) var violated = false
+
+    mutating func append(_ chunk: Data) -> [Data] {
+        buffer.append(chunk)
+        var frames: [Data] = []
+        while buffer.count >= 4 {
+            let length = buffer.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            if length > linkMaxFrameBytes {
+                violated = true
+                buffer = Data()
+                return frames
+            }
+            guard buffer.count >= 4 + length else { break }
+            frames.append(buffer.subdata(in: 4 ..< 4 + length))
+            buffer.removeSubrange(0 ..< 4 + length)
+        }
+        return frames
+    }
+}
+
+// MARK: Sync digest (pure — covered by tests.swift)
+
+struct LinkDigestEntry: Codable, Equatable {
+    var id: String
+    var updatedAt: Double
+    var deleted: Bool
+    var hash: String
+}
+
+// Canonical record JSON, exactly as the Android side
+// computes it (protocol.ts canonicalJson): keys sorted
+// at every depth, no whitespace, numbers in shortest
+// round-trip form (integers without a decimal point).
+// The wire object always carries `board` (null when
+// unboarded) — Android's record validation requires the
+// key — and never the server fields rev/serverUpdatedAt.
+func linkRecordJSONObject(_ record: SyncClipRecord) -> [String: Any]? {
+    var clean = record
+    clean.rev = nil
+    clean.serverUpdatedAt = nil
+    guard let data = try? JSONEncoder().encode(clean),
+          let object = try? JSONSerialization.jsonObject(with: data),
+          var dict = object as? [String: Any] else { return nil }
+    if dict["board"] == nil { dict["board"] = NSNull() }
+    return dict
+}
+
+func linkCanonicalJSON(_ value: Any) -> String {
+    if value is NSNull { return "null" }
+    if let dict = value as? [String: Any] {
+        let entries = dict.keys.sorted().map { key in
+            "\(linkCanonicalJSONString(key)):\(linkCanonicalJSON(dict[key]!))"
+        }
+        return "{\(entries.joined(separator: ","))}"
+    }
+    if let array = value as? [Any] {
+        return "[\(array.map(linkCanonicalJSON).joined(separator: ","))]"
+    }
+    if let string = value as? String {
+        return linkCanonicalJSONString(string)
+    }
+    if let number = value as? NSNumber {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue ? "true" : "false"
+        }
+        let double = number.doubleValue
+        if double == double.rounded(), abs(double) < 9_007_199_254_740_992 {
+            return String(Int64(double))
+        }
+        return "\(double)"
+    }
+    return "null"
+}
+
+func linkCanonicalJSONString(_ string: String) -> String {
+    var out = "\""
+    for scalar in string.unicodeScalars {
+        switch scalar {
+        case "\"": out += "\\\""
+        case "\\": out += "\\\\"
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if scalar.value < 0x20 {
+                out += String(format: "\\u%04x", scalar.value)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+    }
+    return out + "\""
+}
+
+func linkCanonicalRecordData(_ record: SyncClipRecord) -> Data? {
+    guard let object = linkRecordJSONObject(record) else { return nil }
+    return Data(linkCanonicalJSON(object).utf8)
+}
+
+func linkRecordHash(_ record: SyncClipRecord) -> String {
+    guard let data = linkCanonicalRecordData(record) else { return "" }
+    return sha256Hex(data)
+}
+
+func linkDigestEntry(for record: SyncClipRecord) -> LinkDigestEntry {
+    LinkDigestEntry(id: record.id, updatedAt: record.updatedAt,
+                    deleted: record.deleted, hash: linkRecordHash(record))
+}
+
+// Receiving-side record validation, mirroring Android's
+// isLinkRecord: schema:1 shape only, no unknown keys,
+// `board` present (null or string), and a Protected
+// record carrying plaintext content keys is rejected
+// outright — sealed means sealed.
+let linkRecordKeys: Set<String> = [
+    "schema", "id", "kind", "text", "linkTitle", "image", "ocrText",
+    "file", "protected", "sourceApp", "sourceId", "createdAt",
+    "updatedAt", "pinned", "isSnippet", "board", "origin", "deleted",
+]
+
+func linkRawRecordIsValid(_ object: [String: Any]) -> Bool {
+    guard Set(object.keys).isSubset(of: linkRecordKeys) else { return false }
+    guard object["board"] is NSNull || object["board"] is String else {
+        return false
+    }
+    if object["protected"] != nil {
+        if (object["deleted"] as? NSNumber)?.boolValue == true { return false }
+        for key in ["text", "linkTitle", "image", "ocrText", "file"] {
+            if object[key] != nil { return false }
+        }
+        if !(object["board"] is NSNull) { return false }
+    }
+    return true
+}
+
+func linkRecordIsValid(_ record: SyncClipRecord) -> Bool {
+    guard record.schema == 1,
+          !record.id.isEmpty, record.id.count <= 128,
+          ["text", "link", "image", "file", "color"].contains(record.kind),
+          record.createdAt.isFinite, record.updatedAt.isFinite
+    else { return false }
+    if let image = record.image {
+        guard image.sha256.count == 64,
+              image.sha256.allSatisfy({ $0.isHexDigit && !$0.isUppercase })
+        else { return false }
+    }
+    if let envelope = record.protected {
+        guard envelope.v == 1,
+              envelope.room == "sensitive" || envelope.room == "private",
+              envelope.iter > 0, !record.deleted,
+              record.text == nil, record.linkTitle == nil,
+              record.image == nil, record.ocrText == nil,
+              record.file == nil, record.board == nil
+        else { return false }
+        if let blob = envelope.blob {
+            guard blob.sha256.count == 64,
+                  blob.sha256.allSatisfy({ $0.isHexDigit && !$0.isUppercase })
+            else { return false }
+        }
+    }
+    return true
+}
+
+// Chunked list messages: slices of at most `size`, the
+// caller flags every slice but the last `more: true`;
+// an empty list is one empty slice (`more: false`).
+func linkChunks<T>(_ items: [T], size: Int) -> [[T]] {
+    guard !items.isEmpty else { return [[]] }
+    return stride(from: 0, to: items.count, by: size).map {
+        Array(items[$0 ..< min($0 + size, items.count)])
+    }
+}
+
+// Records batches: at most 50, and byte-capped at
+// 384 KiB of canonical JSON, well under the frame cap
+// (the same caps Android's sendRecords uses).
+func linkRecordBatches(_ records: [SyncClipRecord]) -> [[SyncClipRecord]] {
+    var batches: [[SyncClipRecord]] = []
+    var batch: [SyncClipRecord] = []
+    var batchBytes = 0
+    for record in records {
+        let size = linkCanonicalRecordData(record)?.count ?? 0
+        if batch.count >= 50 || (!batch.isEmpty && batchBytes + size > 384 * 1024) {
+            batches.append(batch)
+            batch = []
+            batchBytes = 0
+        }
+        batch.append(record)
+        batchBytes += size
+    }
+    batches.append(batch)
+    return batches
+}
+
+// Which of the peer's records we want: anything we do
+// not hold, anything newer, and at an exact updatedAt
+// tie the higher hash — so both sides pick the same
+// winner and deletes (tombstones ride the digest like
+// any record) never resurrect.
+func linkWantIDs(local: [LinkDigestEntry],
+                 remote: [LinkDigestEntry]) -> [String] {
+    let mine = Dictionary(local.map { ($0.id, $0) },
+                          uniquingKeysWith: { first, _ in first })
+    return remote.compactMap { entry in
+        guard let local = mine[entry.id] else { return entry.id }
+        if entry.updatedAt != local.updatedAt {
+            return entry.updatedAt > local.updatedAt ? entry.id : nil
+        }
+        return entry.hash > local.hash ? entry.id : nil
+    }
+}
+
+// Whether an incoming record should replace what we
+// hold — the same LWW rule the digest diff uses, so a
+// record we asked for and a live push are judged alike.
+func linkShouldApply(incoming: SyncClipRecord,
+                     local: LinkDigestEntry?) -> Bool {
+    guard let local else { return true }
+    if incoming.updatedAt != local.updatedAt {
+        return incoming.updatedAt > local.updatedAt
+    }
+    return linkRecordHash(incoming) > local.hash
+}
+
+
+// MARK: Link transport + session
+//
+// One session at a time (pairwise, v1): a second
+// incoming connection while one is live is refused.
+// The listener advertises only while a pairing code
+// is showing or at least one peer is pinned (so a
+// linked phone can find this Mac for auto-sync) —
+// because the advertisement carries this Mac's name
+// to everyone on the Wi-Fi, which the UI discloses.
+// Browsing starts when the Linked Devices tab opens.
+
+struct LinkDiscoveredPeer: Equatable {
+    var deviceID: String
+    var name: String
+    var platform: String
+    var endpoint: NWEndpoint
+
+    static func == (a: LinkDiscoveredPeer, b: LinkDiscoveredPeer) -> Bool {
+        a.deviceID == b.deviceID && a.name == b.name && a.platform == b.platform
+    }
+}
+
+enum LinkUIState: Equatable {
+    case idle
+    case showingCode(display: String, secondsLeft: Int)
+    case connecting(peerName: String)
+    case awaitingConfirm(words: [String], peerName: String)
+    case syncing(peerName: String)
+    case message(String)
+    case error(String)
+}
+
+struct LinkHello: Codable {
+    var t: String
+    var v: Int
+    var deviceId: String
+    var name: String
+    var plat: String
+    var idPub: String
+    var ephPub: String
+    var nonce: String
+}
+
+final class LinkSession {
+    let connection: NWConnection
+    let isListener: Bool
+    var frameBuffer = LinkFrameBuffer()
+    var helloReceived = false
+    var ephemeral = Curve25519.KeyAgreement.PrivateKey()
+    var nonce = Data((0 ..< 16).map { _ in UInt8.random(in: 0 ... 255) })
+    var peerHello: LinkHello?
+    var transcript: Data?
+    var sessionKey: Data?
+    var sendCounter: UInt64 = 0
+    var receiveCounter: UInt64 = 0
+    var codeProofAccepted = false
+    var localConfirmed = false
+    var peerConfirmed = false
+    var authenticated = false
+    var enteredCode: String?
+    var appliedCount = 0
+    var sentCount = 0
+    // Sync-round state, mirroring Android's engine.ts:
+    // a round completes when both sides have sent digest,
+    // wanted records and wanted blobs, and both `done`s
+    // are in.
+    var roundActive = false
+    var pendingRound = false
+    var digestSent = false
+    var peerDigest: [LinkDigestEntry] = []
+    var peerDigestComplete = false
+    var wantSent = false
+    var peerWantIDs: [String] = []
+    var peerWantReceived = false
+    var recordsSent = false
+    var peerRecordsComplete = false
+    var blobWantSent = false
+    var peerBlobWantHashes: [String] = []
+    var peerBlobWantReceived = false
+    var blobsSent = false
+    var doneSent = false
+    var doneReceived = false
+    var partialBlobs: [String: Data] = [:]
+    var closed = false
+
+    init(connection: NWConnection, isListener: Bool) {
+        self.connection = connection
+        self.isListener = isListener
+    }
+
+    var sendDirectionTag: UInt32 { isListener ? 1 : 2 }
+    var receiveDirectionTag: UInt32 { isListener ? 2 : 1 }
+    var peerName: String { peerHello?.name ?? "device" }
+    var peerDeviceID: String? { peerHello?.deviceId }
+}
+
+final class DeviceLinkManager {
+    weak var app: AppController?
+    var onStateChange: (() -> Void)?
+
+    let identity: LinkIdentity
+    let peerStore: LinkPeerStore
+    var uiState: LinkUIState = .idle {
+        didSet { onStateChange?() }
+    }
+    private(set) var discovered: [LinkDiscoveredPeer] = []
+    private(set) var listeningPort: UInt16 = linkDefaultPort
+    private(set) var listenerFailed = false
+
+    private var listener: NWListener?
+    private var browser: NWBrowser?
+    private var session: LinkSession?
+    private var pairingCode: LinkPairingCode?
+    private var codeTimer: Timer?
+    private var confirmWork: DispatchWorkItem?
+    private var lastAutoAttempt: [String: Double] = [:]
+    private var imageHashCache: [String: (size: Int, modified: Double, hash: String)] = [:]
+
+    init(identity: LinkIdentity? = nil, peerStore: LinkPeerStore = LinkPeerStore()) {
+        self.identity = identity ?? LinkIdentityKeychain.loadOrCreate()
+        self.peerStore = peerStore
+    }
+
+    var deviceName: String {
+        Host.current().localizedName ?? "This Mac"
+    }
+
+    var pinnedPeers: [LinkPinnedPeer] { peerStore.peers }
+    var activePeerDeviceID: String? {
+        guard let session, session.authenticated else { return nil }
+        return session.peerDeviceID
+    }
+
+    // MARK: Lifecycle
+
+    // Start advertising + browsing. Called when the
+    // Linked Devices tab opens, when a code is shown,
+    // and at launch when a peer is already pinned.
+    func start() {
+        startBrowser()
+        // Advertise only while paired or showing a code:
+        // the advertisement carries this Mac's name to
+        // the whole Wi-Fi.
+        if !peerStore.peers.isEmpty { startListener() }
+    }
+
+    func startIfPinned() {
+        if !peerStore.peers.isEmpty { start() }
+    }
+
+    private func startListener() {
+        guard listener == nil else { return }
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let made: NWListener?
+        if let port = NWEndpoint.Port(rawValue: linkDefaultPort) {
+            made = try? NWListener(using: params, on: port)
+        } else {
+            made = nil
+        }
+        let listener = made ?? (try? NWListener(using: params))
+        guard let listener else {
+            listenerFailed = true
+            return
+        }
+        listener.service = NWListener.Service(
+            name: deviceName, type: linkServiceType, domain: nil,
+            txtRecord: NWTXTRecord([
+                "v": "1", "id": identity.deviceID,
+                "name": deviceName, "plat": "mac",
+            ]))
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.listeningPort = listener.port?.rawValue ?? linkDefaultPort
+                self.listenerFailed = false
+                self.onStateChange?()
+            case .failed:
+                self.listenerFailed = true
+                self.listener = nil
+                self.onStateChange?()
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            guard self.session == nil else {
+                // Pairwise v1: one live session. A second
+                // device is refused, not queued.
+                connection.cancel()
+                return
+            }
+            let session = LinkSession(connection: connection, isListener: true)
+            self.session = session
+            self.wire(session)
+            connection.start(queue: .main)
+        }
+        self.listener = listener
+        listener.start(queue: .main)
+    }
+
+    private func startBrowser() {
+        guard browser == nil else { return }
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        // bonjourWithTXTRecord, not bonjour: only the
+        // former delivers TXT metadata (id/name/plat)
+        // with each result.
+        let browser = NWBrowser(
+            for: .bonjourWithTXTRecord(type: linkServiceType, domain: nil),
+            using: params)
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self else { return }
+            var found: [LinkDiscoveredPeer] = []
+            for result in results {
+                guard case .bonjour(let txt) = result.metadata else { continue }
+                let fields = txt.dictionary
+                guard let id = fields["id"], id != self.identity.deviceID
+                else { continue }
+                found.append(LinkDiscoveredPeer(
+                    deviceID: id,
+                    name: fields["name"] ?? "ClipKeep device",
+                    platform: fields["plat"] ?? "unknown",
+                    endpoint: result.endpoint))
+            }
+            self.discovered = found.sorted { $0.name < $1.name }
+            self.onStateChange?()
+            self.maybeAutoConnect()
+        }
+        browser.stateUpdateHandler = { [weak self] state in
+            if case .failed = state { self?.browser = nil }
+        }
+        self.browser = browser
+        browser.start(queue: .main)
+    }
+
+    // A pinned peer appeared: reconnect without a code.
+    // Only the lexicographically smaller device id
+    // initiates, so both sides do not dial each other
+    // at once; manual Sync now works from either side.
+    private func maybeAutoConnect() {
+        guard session == nil else { return }
+        let now = Date().timeIntervalSince1970
+        for peer in discovered where peerStore.peer(deviceID: peer.deviceID) != nil {
+            guard identity.deviceID < peer.deviceID else { continue }
+            if let last = lastAutoAttempt[peer.deviceID], now - last < 60 { continue }
+            lastAutoAttempt[peer.deviceID] = now
+            connect(to: peer, enteredCode: nil)
+            return
+        }
+    }
+
+    // MARK: Pairing entry points (Settings UI)
+
+    func showPairingCode() {
+        start()
+        startListener()
+        let code = linkGenerateCode()
+        pairingCode = LinkPairingCode(
+            normalized: code, now: Date().timeIntervalSince1970)
+        updateCodeUI()
+        codeTimer?.invalidate()
+        codeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) {
+            [weak self] _ in self?.updateCodeUI()
+        }
+    }
+
+    private func updateCodeUI() {
+        guard let code = pairingCode else { return }
+        let left = Int(ceil(code.expiresAt - Date().timeIntervalSince1970))
+        if left <= 0 {
+            pairingCode = nil
+            codeTimer?.invalidate()
+            uiState = .error("That code expired. Show a new code and try again.")
+            return
+        }
+        uiState = .showingCode(display: linkDisplayCode(code.normalized),
+                               secondsLeft: left)
+    }
+
+    func cancelPairingCode() {
+        pairingCode = nil
+        codeTimer?.invalidate()
+        if case .showingCode = uiState { uiState = .idle }
+    }
+
+    func connect(to peer: LinkDiscoveredPeer, enteredCode: String?) {
+        guard session == nil else {
+            uiState = .error("Already connected to another device. Finish or cancel that first.")
+            return
+        }
+        start()
+        let connection = NWConnection(to: peer.endpoint, using: .tcp)
+        beginConnector(connection, peerName: peer.name, enteredCode: enteredCode)
+    }
+
+    // Manual-IP fallback for networks where discovery is
+    // blocked (guest Wi-Fi client isolation, VPNs).
+    func connectManual(host: String, port: UInt16, enteredCode: String?) {
+        guard session == nil else {
+            uiState = .error("Already connected to another device. Finish or cancel that first.")
+            return
+        }
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            uiState = .error("That port isn't valid.")
+            return
+        }
+        start()
+        let connection = NWConnection(
+            host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        beginConnector(connection, peerName: host, enteredCode: enteredCode)
+    }
+
+    private func beginConnector(_ connection: NWConnection, peerName: String,
+                                enteredCode: String?) {
+        let session = LinkSession(connection: connection, isListener: false)
+        session.enteredCode = enteredCode.map(linkNormalizeCode)
+        self.session = session
+        uiState = .connecting(peerName: peerName)
+        wire(session)
+        connection.start(queue: .main)
+    }
+
+    func syncNow(peer: LinkPinnedPeer) {
+        if let session, session.authenticated,
+           session.peerDeviceID == peer.deviceID {
+            startRound(session)
+            return
+        }
+        if let found = discovered.first(where: { $0.deviceID == peer.deviceID }) {
+            connect(to: found, enteredCode: nil)
+        } else {
+            uiState = .error("\(peer.name) isn't reachable. Both devices must be on the same Wi-Fi, with ClipKeep open on \(peer.name).")
+        }
+    }
+
+    func unpair(peer: LinkPinnedPeer) {
+        peerStore.unpair(deviceID: peer.deviceID)
+        if session?.peerDeviceID == peer.deviceID {
+            closeSession(message: nil)
+        }
+        uiState = .message("Unpaired \(peer.name). Unpairing stops future sync. Clips already on the other device stay there.")
+    }
+
+    func confirmPairing() {
+        guard let session, session.transcript != nil else { return }
+        session.localConfirmed = true
+        sendConfirm(session)
+        maybeFinishPairing(session)
+    }
+
+    func rejectPairing() {
+        guard let session else { return }
+        sendMessage(session, ["t": "error", "code": "rejected"])
+        pairingCode = nil
+        codeTimer?.invalidate()
+        closeSession(message: "Pairing declined. The code no longer works — show a new one to try again.")
+    }
+
+    func disconnect() {
+        closeSession(message: nil)
+        uiState = .idle
+    }
+
+    // MARK: Session wiring
+
+    private func wire(_ session: LinkSession) {
+        session.connection.stateUpdateHandler = { [weak self] state in
+            guard let self, self.session === session, !session.closed else { return }
+            switch state {
+            case .ready:
+                if !session.isListener {
+                    self.sendHello(session, type: "hello")
+                }
+                self.receiveLoop(session)
+            case .failed, .cancelled:
+                self.sessionEnded(session)
+            case .waiting:
+                if !session.isListener {
+                    self.closeSession(
+                        message: "Couldn't reach that device. Both devices must be on the same Wi-Fi.")
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func receiveLoop(_ session: LinkSession) {
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) {
+            [weak self] data, _, isComplete, error in
+            guard let self, self.session === session, !session.closed else { return }
+            if let data, !data.isEmpty {
+                for frame in session.frameBuffer.append(data) {
+                    self.handleFrame(session, frame: frame)
+                    if session.closed { return }
+                }
+                if session.frameBuffer.violated {
+                    self.closeSession(message: "That device sent something ClipKeep couldn't read. The connection was closed.")
+                    return
+                }
+            }
+            if isComplete || error != nil {
+                self.sessionEnded(session)
+                return
+            }
+            self.receiveLoop(session)
+        }
+    }
+
+    private func sessionEnded(_ session: LinkSession) {
+        guard self.session === session else { return }
+        let wasAuthenticated = session.authenticated
+        let name = session.peerName
+        self.session = nil
+        confirmWork?.cancel()
+        if case .awaitingConfirm = uiState {
+            uiState = .error("The connection to \(name) ended before pairing finished.")
+        } else if case .connecting = uiState {
+            uiState = .error("Couldn't reach \(name). Both devices must be on the same Wi-Fi, with ClipKeep open on both.")
+        } else if case .syncing = uiState {
+            uiState = wasAuthenticated
+                ? .message("Disconnected from \(name).")
+                : .error("The connection to \(name) ended.")
+        }
+        onStateChange?()
+    }
+
+    private func closeSession(message: String?) {
+        guard let session else {
+            if let message { uiState = .error(message) }
+            return
+        }
+        session.closed = true
+        session.connection.cancel()
+        self.session = nil
+        confirmWork?.cancel()
+        if let message { uiState = .error(message) }
+        onStateChange?()
+    }
+
+    // MARK: Handshake
+
+    private func sendHello(_ session: LinkSession, type: String) {
+        let hello = LinkHello(
+            t: type, v: 1, deviceId: identity.deviceID, name: deviceName,
+            plat: "mac",
+            idPub: identity.publicKeyData.base64EncodedString(),
+            ephPub: session.ephemeral.publicKey.rawRepresentation.base64EncodedString(),
+            nonce: session.nonce.base64EncodedString())
+        guard let data = try? JSONEncoder().encode(hello) else { return }
+        session.connection.send(
+            content: linkLengthPrefixed(data),
+            completion: .contentProcessed { _ in })
+    }
+
+    private func handleFrame(_ session: LinkSession, frame: Data) {
+        if !session.helloReceived {
+            handleHello(session, frame: frame)
+            return
+        }
+        guard let key = session.sessionKey, let transcript = session.transcript,
+              let plaintext = linkOpenFrame(
+                sealed: frame, sessionKey: key, transcript: transcript,
+                directionTag: session.receiveDirectionTag,
+                counter: session.receiveCounter),
+              let object = try? JSONSerialization.jsonObject(with: plaintext),
+              let message = object as? [String: Any],
+              let type = message["t"] as? String
+        else {
+            closeSession(message: "That device sent something ClipKeep couldn't verify. The connection was closed.")
+            return
+        }
+        session.receiveCounter += 1
+        handleMessage(session, type: type, message: message)
+    }
+
+    private func handleHello(_ session: LinkSession, frame: Data) {
+        // A plaintext error frame (e.g. version mismatch)
+        // can arrive instead of a hello.
+        if let object = try? JSONSerialization.jsonObject(with: frame),
+           let dict = object as? [String: Any], dict["t"] as? String == "error" {
+            closeSession(message: dict["code"] as? String == "version"
+                ? "The other device speaks a different linking version. Update ClipKeep on both devices."
+                : "The other device refused the connection.")
+            return
+        }
+        guard let hello = try? JSONDecoder().decode(LinkHello.self, from: frame)
+        else {
+            closeSession(message: "The other device sent an invalid hello.")
+            return
+        }
+        guard hello.v == 1 else {
+            sendPlaintext(session, ["t": "error", "code": "version"])
+            closeSession(message: "The other device speaks a different linking version. Update ClipKeep on both devices.")
+            return
+        }
+        guard (session.isListener && hello.t == "hello")
+                || (!session.isListener && hello.t == "helloAck"),
+              hello.deviceId != identity.deviceID,
+              let peerIDPub = Data(base64Encoded: hello.idPub),
+              let peerEphPub = Data(base64Encoded: hello.ephPub),
+              let peerNonce = Data(base64Encoded: hello.nonce),
+              peerIDPub.count == 32, peerEphPub.count == 32, peerNonce.count == 16,
+              linkDeviceID(forPublicKey: peerIDPub) == hello.deviceId,
+              let shared = linkSharedSecret(
+                ephemeralPrivate: session.ephemeral, peerEphemeralPub: peerEphPub)
+        else {
+            closeSession(message: "The other device sent an invalid hello.")
+            return
+        }
+        session.helloReceived = true
+        session.peerHello = hello
+        let transcript: Data
+        if session.isListener {
+            transcript = linkTranscript(
+                aIdentityPub: identity.publicKeyData, bIdentityPub: peerIDPub,
+                aEphemeralPub: session.ephemeral.publicKey.rawRepresentation,
+                bEphemeralPub: peerEphPub,
+                aNonce: session.nonce, bNonce: peerNonce)
+        } else {
+            transcript = linkTranscript(
+                aIdentityPub: peerIDPub, bIdentityPub: identity.publicKeyData,
+                aEphemeralPub: peerEphPub,
+                bEphemeralPub: session.ephemeral.publicKey.rawRepresentation,
+                aNonce: peerNonce, bNonce: session.nonce)
+        }
+        session.transcript = transcript
+        session.sessionKey = linkSessionKey(sharedSecret: shared, transcript: transcript)
+        peerStore.touch(deviceID: hello.deviceId,
+                        seen: Date().timeIntervalSince1970)
+
+        if session.isListener {
+            sendHello(session, type: "helloAck")
+            // Wait for the connector's codeProof (pairing)
+            // or auth (pinned reconnect).
+        } else if peerStore.peer(deviceID: hello.deviceId) != nil {
+            // Pinned reconnect: prove the pinned identity
+            // instead of a code; the listener answers with
+            // its own auth for mutual verification.
+            sendAuth(session)
+        } else if let code = session.enteredCode, code.count == 8 {
+            let proof = linkCodeProof(code: code, transcript: transcript)
+            sendMessage(session, ["t": "codeProof",
+                                  "proof": proof.base64EncodedString()])
+        } else {
+            closeSession(message: "Enter the 8-character code shown on the other device.")
+        }
+    }
+
+    private func sendPlaintext(_ session: LinkSession, _ message: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: message)
+        else { return }
+        session.connection.send(
+            content: linkLengthPrefixed(data),
+            completion: .contentProcessed { _ in })
+    }
+
+    private func sendAuth(_ session: LinkSession) {
+        guard let transcript = session.transcript,
+              let sig = identity.sign(transcript) else { return }
+        sendMessage(session, ["t": "auth", "sig": sig.base64EncodedString()])
+    }
+
+    private func sendConfirm(_ session: LinkSession) {
+        guard let transcript = session.transcript,
+              let sig = identity.sign(transcript) else { return }
+        sendMessage(session, ["t": "confirm", "sig": sig.base64EncodedString()])
+    }
+
+    private func maybeFinishPairing(_ session: LinkSession) {
+        guard session.localConfirmed, session.peerConfirmed,
+              let hello = session.peerHello,
+              let peerIDPub = Data(base64Encoded: hello.idPub) else { return }
+        confirmWork?.cancel()
+        let now = Date().timeIntervalSince1970
+        if peerStore.peer(deviceID: hello.deviceId) == nil {
+            peerStore.pin(LinkPinnedPeer(
+                deviceID: hello.deviceId, name: hello.name,
+                platform: hello.plat,
+                publicKeyB64: peerIDPub.base64EncodedString(),
+                lastSeen: now, lastSync: nil))
+            pairingCode = nil
+            codeTimer?.invalidate()
+        } else {
+            peerStore.touch(deviceID: hello.deviceId, seen: now)
+        }
+        session.authenticated = true
+        uiState = .syncing(peerName: hello.name)
+        startRound(session)
+    }
+
+    private func startConfirmTimeout(_ session: LinkSession) {
+        confirmWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.session === session, !session.authenticated
+            else { return }
+            self.sendMessage(session, ["t": "error", "code": "timeout"])
+            self.pairingCode = nil
+            self.codeTimer?.invalidate()
+            self.closeSession(message: "Pairing timed out. The code no longer works — show a new one to try again.")
+        }
+        confirmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + linkConfirmTimeout,
+                                      execute: work)
+    }
+
+    // MARK: Messages
+
+    private func sendMessage(_ session: LinkSession, _ message: [String: Any]) {
+        guard let key = session.sessionKey, let transcript = session.transcript,
+              let plaintext = try? JSONSerialization.data(withJSONObject: message),
+              let sealed = linkSealFrame(
+                plaintext: plaintext, sessionKey: key, transcript: transcript,
+                directionTag: session.sendDirectionTag,
+                counter: session.sendCounter)
+        else { return }
+        session.sendCounter += 1
+        session.connection.send(
+            content: linkLengthPrefixed(sealed),
+            completion: .contentProcessed { _ in })
+    }
+
+    private func handleMessage(_ session: LinkSession, type: String,
+                               message: [String: Any]) {
+        switch type {
+        case "codeProof":
+            handleCodeProof(session, message: message)
+        case "proofOk":
+            // The code matched. Show the confirmation
+            // words on this side too — both users confirm.
+            if !session.isListener, let transcript = session.transcript {
+                uiState = .awaitingConfirm(
+                    words: linkConfirmWords(transcript: transcript),
+                    peerName: session.peerName)
+                startConfirmTimeout(session)
+            }
+        case "auth":
+            handleAuth(session, message: message)
+        case "confirm":
+            handleConfirm(session, message: message)
+        case "error":
+            handleError(session, message: message)
+        case "digest", "want", "records", "blobWant", "blob", "done":
+            guard session.authenticated else {
+                closeSession(message: "Sync started before pairing finished.")
+                return
+            }
+            handleSyncMessage(session, type: type, message: message)
+        default:
+            closeSession(message: "The other device sent an unknown message.")
+        }
+    }
+
+    private func handleError(_ session: LinkSession, message: [String: Any]) {
+        switch message["code"] as? String ?? "" {
+        case "wrong-code":
+            closeSession(message: "That code was not accepted. Check it and try again.")
+        case "expired":
+            closeSession(message: "That code has expired. Show a fresh code and try again.")
+        case "burned":
+            closeSession(message: "Too many wrong attempts — that code is burned. Show a fresh code.")
+        case "rejected":
+            pairingCode = nil
+            codeTimer?.invalidate()
+            closeSession(message: "Pairing was rejected on the other device.")
+        case "timeout":
+            pairingCode = nil
+            codeTimer?.invalidate()
+            closeSession(message: "Pairing timed out — start again with a fresh code.")
+        case "not-paired":
+            closeSession(message: "That device is not paired with this Mac. Pair it first.")
+        default:
+            closeSession(message: "The other device ended the session.")
+        }
+    }
+
+    private func handleCodeProof(_ session: LinkSession, message: [String: Any]) {
+        guard session.isListener, !session.authenticated,
+              let transcript = session.transcript,
+              let proofB64 = message["proof"] as? String,
+              let proof = Data(base64Encoded: proofB64) else {
+            closeSession(message: "Unexpected code proof.")
+            return
+        }
+        // No live code reads as expired, as on Android.
+        guard var code = pairingCode else {
+            sendMessage(session, ["t": "error", "code": "expired"])
+            closeSession(message: nil)
+            return
+        }
+        let matches = linkCodeProofMatches(
+            proof: proof, code: code.normalized, transcript: transcript)
+        let outcome = code.attempt(
+            proofMatches: matches, now: Date().timeIntervalSince1970)
+        pairingCode = code
+        switch outcome {
+        case .accepted:
+            session.codeProofAccepted = true
+            sendMessage(session, ["t": "proofOk"])
+            uiState = .awaitingConfirm(
+                words: linkConfirmWords(transcript: transcript),
+                peerName: session.peerName)
+            startConfirmTimeout(session)
+        case .wrong(let left):
+            sendMessage(session, ["t": "error", "code": "wrong-code"])
+            closeSession(message: "A device entered the wrong code. \(left) \(left == 1 ? "try" : "tries") left before the code stops working.")
+            if pairingCode != nil { updateCodeUI() }
+        case .burned, .alreadyUsed:
+            pairingCode = nil
+            codeTimer?.invalidate()
+            sendMessage(session, ["t": "error", "code": "burned"])
+            closeSession(message: "Too many wrong attempts — that code is burned. Show a fresh code.")
+        case .expired:
+            pairingCode = nil
+            codeTimer?.invalidate()
+            sendMessage(session, ["t": "error", "code": "expired"])
+            closeSession(message: "That code has expired. Show a fresh code and try again.")
+        }
+    }
+
+    // Pinned reconnect: verify against the pinned key,
+    // not merely the presented one. The listener answers
+    // with its own auth; the connector verifies that
+    // against its pin. No code, no words.
+    private func handleAuth(_ session: LinkSession, message: [String: Any]) {
+        guard !session.authenticated, let transcript = session.transcript,
+              let hello = session.peerHello,
+              let sigB64 = message["sig"] as? String,
+              let sig = Data(base64Encoded: sigB64)
+        else {
+            closeSession(message: "Unexpected authentication.")
+            return
+        }
+        guard let pinned = peerStore.peer(deviceID: hello.deviceId),
+              let pinnedKey = pinned.publicKeyData,
+              pinnedKey == Data(base64Encoded: hello.idPub),
+              LinkIdentity.verify(signature: sig, message: transcript,
+                                  publicKey: pinnedKey)
+        else {
+            if session.isListener {
+                sendMessage(session, ["t": "error", "code": "not-paired"])
+            }
+            closeSession(message: "That device is not paired with this Mac. Pair it first.")
+            return
+        }
+        session.localConfirmed = true
+        session.peerConfirmed = true
+        if session.isListener { sendAuth(session) }
+        maybeFinishPairing(session)
+    }
+
+    private func handleConfirm(_ session: LinkSession, message: [String: Any]) {
+        guard !session.authenticated, let transcript = session.transcript,
+              let hello = session.peerHello,
+              let sigB64 = message["sig"] as? String,
+              let sig = Data(base64Encoded: sigB64),
+              let peerIDPub = Data(base64Encoded: hello.idPub)
+        else {
+            closeSession(message: "Unexpected confirmation.")
+            return
+        }
+        // First pairing: the peer's confirm only counts
+        // after the code proof on the listener side.
+        if session.isListener, !session.codeProofAccepted {
+            closeSession(message: "Unexpected confirmation.")
+            return
+        }
+        guard LinkIdentity.verify(signature: sig, message: transcript,
+                                  publicKey: peerIDPub) else {
+            pairingCode = nil
+            codeTimer?.invalidate()
+            closeSession(message: "The other device's confirmation did not verify.")
+            return
+        }
+        session.peerConfirmed = true
+        maybeFinishPairing(session)
+    }
+
+    // MARK: Sync exchange
+    //
+    // Symmetric rounds, mirroring Android's engine.ts:
+    // either side may start one (on connect, on Sync
+    // now, on a local change under an open session).
+    // Chunked list messages carry `more`; the final
+    // chunk has more:false and an empty list is one
+    // chunk with more:false.
+
+    private func startRound(_ session: LinkSession) {
+        guard session.authenticated, !session.roundActive else { return }
+        session.roundActive = true
+        session.pendingRound = false
+        session.appliedCount = 0
+        session.sentCount = 0
+        session.digestSent = false
+        session.peerDigest = []
+        session.peerDigestComplete = false
+        session.wantSent = false
+        session.peerWantIDs = []
+        session.peerWantReceived = false
+        session.recordsSent = false
+        session.peerRecordsComplete = false
+        session.blobWantSent = false
+        session.peerBlobWantHashes = []
+        session.peerBlobWantReceived = false
+        session.blobsSent = false
+        session.doneSent = false
+        session.doneReceived = false
+        uiState = .syncing(peerName: session.peerName)
+        let digest = currentRecords().map(linkDigestEntry)
+            .sorted { $0.id < $1.id }
+        let chunks = linkChunks(digest, size: 400)
+        for (index, chunk) in chunks.enumerated() {
+            let encoded = (try? JSONEncoder().encode(chunk))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
+            sendMessage(session, ["t": "digest", "records": encoded,
+                                  "more": index < chunks.count - 1])
+        }
+        session.digestSent = true
+        maybeSendWant(session)
+        maybeSendDone(session)
+    }
+
+    private func maybeSendWant(_ session: LinkSession) {
+        guard session.roundActive, !session.wantSent,
+              session.peerDigestComplete else { return }
+        session.wantSent = true
+        let local = currentRecords().map(linkDigestEntry)
+        let ids = linkWantIDs(local: local, remote: session.peerDigest)
+        let chunks = linkChunks(ids, size: 1000)
+        for (index, chunk) in chunks.enumerated() {
+            sendMessage(session, ["t": "want", "ids": chunk,
+                                  "more": index < chunks.count - 1])
+        }
+    }
+
+    private func maybeSendBlobWant(_ session: LinkSession) {
+        guard session.roundActive, !session.blobWantSent,
+              session.peerRecordsComplete else { return }
+        session.blobWantSent = true
+        let chunks = linkChunks(missingBlobHashes(), size: 1000)
+        for (index, chunk) in chunks.enumerated() {
+            sendMessage(session, ["t": "blobWant", "hashes": chunk,
+                                  "more": index < chunks.count - 1])
+        }
+        maybeSendDone(session)
+    }
+
+    private func maybeSendDone(_ session: LinkSession) {
+        guard session.roundActive, !session.doneSent, session.digestSent,
+              session.peerWantReceived, session.recordsSent,
+              session.peerBlobWantReceived, session.blobsSent
+        else { return }
+        session.doneSent = true
+        sendMessage(session, ["t": "done", "applied": session.appliedCount,
+                              "sent": session.sentCount])
+        maybeCompleteRound(session)
+    }
+
+    private func maybeCompleteRound(_ session: LinkSession) {
+        guard session.roundActive, session.doneSent, session.doneReceived,
+              let peerID = session.peerDeviceID else { return }
+        session.roundActive = false
+        peerStore.touch(deviceID: peerID,
+                        seen: Date().timeIntervalSince1970,
+                        synced: Date().timeIntervalSince1970)
+        uiState = .message("Synced with \(session.peerName). Clips go directly between your devices — nothing is stored in ClipKeep's cloud.")
+        app?.refreshList()
+        if session.pendingRound { startRound(session) }
+    }
+
+    private func handleSyncMessage(_ session: LinkSession, type: String,
+                                   message: [String: Any]) {
+        let more = message["more"] as? Bool ?? false
+        switch type {
+        case "digest":
+            if !session.roundActive { startRound(session) }
+            session.peerDigest.append(contentsOf: decodeDigest(message))
+            if !more {
+                session.peerDigestComplete = true
+                maybeSendWant(session)
+            }
+        case "want":
+            session.peerWantIDs.append(
+                contentsOf: (message["ids"] as? [String] ?? []))
+            if !more {
+                session.peerWantReceived = true
+                let ids = session.peerWantIDs
+                session.peerWantIDs = []
+                sendRecords(session, ids: ids)
+                session.recordsSent = true
+                maybeSendDone(session)
+            }
+        case "records":
+            let items = decodeRecords(message)
+            if !items.isEmpty {
+                session.appliedCount += applyRecords(items)
+                app?.refreshList()
+            }
+            if !more {
+                session.peerRecordsComplete = true
+                maybeSendBlobWant(session)
+            }
+        case "blobWant":
+            let hashes = (message["hashes"] as? [String] ?? []).filter {
+                $0.count == 64 && $0.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+            }
+            session.peerBlobWantHashes.append(contentsOf: hashes)
+            if !more {
+                session.peerBlobWantReceived = true
+                let wanted = session.peerBlobWantHashes
+                session.peerBlobWantHashes = []
+                for hash in wanted { sendBlob(session, hash: hash) }
+                session.blobsSent = true
+                maybeSendDone(session)
+            }
+        case "blob":
+            receiveBlob(session, message: message)
+        case "done":
+            session.doneReceived = true
+            maybeCompleteRound(session)
+        default:
+            break
+        }
+    }
+
+    private func decodeDigest(_ message: [String: Any]) -> [LinkDigestEntry] {
+        guard let raw = message["records"],
+              let data = try? JSONSerialization.data(withJSONObject: raw),
+              let entries = try? JSONDecoder().decode([LinkDigestEntry].self, from: data)
+        else { return [] }
+        return entries
+    }
+
+    private func decodeRecords(_ message: [String: Any]) -> [SyncClipRecord] {
+        guard let raw = message["items"] as? [Any] else { return [] }
+        return raw.compactMap { entry in
+            guard let object = entry as? [String: Any],
+                  linkRawRecordIsValid(object),
+                  let data = try? JSONSerialization.data(withJSONObject: object),
+                  let record = try? JSONDecoder().decode(SyncClipRecord.self, from: data),
+                  linkRecordIsValid(record)
+            else { return nil }
+            return record
+        }
+    }
+
+    private func sendRecords(_ session: LinkSession, ids: [String]) {
+        let byID = Dictionary(currentRecords().map { ($0.id, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        let wanted = ids.compactMap { byID[$0] }
+        let batches = linkRecordBatches(wanted)
+        for (index, batch) in batches.enumerated() {
+            sendRecordBatch(session, batch, more: index < batches.count - 1)
+            session.sentCount += batch.count
+        }
+    }
+
+    private func sendRecordBatch(_ session: LinkSession,
+                                 _ batch: [SyncClipRecord], more: Bool) {
+        let items = batch.compactMap(linkRecordJSONObject)
+        sendMessage(session, ["t": "records", "items": items, "more": more])
+    }
+
+    // Live push: a local change under an open session
+    // starts a round (the digest diff carries the
+    // change); during a round it queues the next one.
+    // Secret clips never travel — they are excluded
+    // from the digest, as in cloud sync.
+    func noteLocalMutation(_ id: String) {
+        guard let session, session.authenticated else { return }
+        if session.roundActive {
+            session.pendingRound = true
+        } else {
+            startRound(session)
+        }
+    }
+
+    // MARK: Records — the whole library, existing format
+    //
+    // Open clips and tombstones map through the same
+    // syncRecord the cloud push uses; Protected clips
+    // are rebuilt as schema:1 records carrying their
+    // sealed envelope verbatim. Secrets are excluded
+    // exactly as cloud seeding excludes them.
+
+    func currentRecords() -> [SyncClipRecord] {
+        guard let app else { return [] }
+        var byID: [String: SyncClipRecord] = [:]
+        for item in app.store.items where !item.isSecret {
+            byID[item.id] = record(for: item, deleted: false)
+        }
+        for stone in app.store.tombstones {
+            let source = stone.isSecret ? syncScrubbedForDelete(stone) : stone
+            let record = record(for: source, deleted: true)
+            if let existing = byID[stone.id],
+               existing.updatedAt >= record.updatedAt {
+                continue
+            }
+            byID[stone.id] = record
+        }
+        for clip in app.protectedStore.clips {
+            let record = SyncClipRecord(
+                schema: 1, id: clip.id, kind: clip.kind,
+                text: nil, linkTitle: nil, image: nil, ocrText: nil,
+                file: nil, sourceApp: nil, sourceId: nil,
+                createdAt: clip.createdAt, updatedAt: clip.updatedAt,
+                pinned: false, board: nil, isSnippet: nil,
+                protected: clip.envelope,
+                origin: SyncOrigin(deviceId: clip.originDevice,
+                                   platform: clip.originPlatform ?? "mac"),
+                deleted: false, rev: nil, serverUpdatedAt: nil)
+            if let existing = byID[clip.id],
+               existing.updatedAt > record.updatedAt {
+                continue
+            }
+            byID[clip.id] = record
+        }
+        for (id, stone) in app.protectedStore.pendingTombstones {
+            byID[id] = syncProtectedTombstoneRecord(
+                id: id, stone: stone, deviceID: app.store.deviceID)
+        }
+        return Array(byID.values)
+    }
+
+    private func currentRecord(id: String) -> SyncClipRecord? {
+        guard let app else { return nil }
+        if let clip = app.protectedStore.clipsByID[id] {
+            return currentRecords().first { $0.id == clip.id }
+        }
+        if let item = app.store.items.first(where: { $0.id == id }) {
+            if item.isSecret { return nil }
+            return record(for: item, deleted: false)
+        }
+        if let stone = app.store.tombstones.first(where: { $0.id == id }) {
+            let source = stone.isSecret ? syncScrubbedForDelete(stone) : stone
+            return record(for: source, deleted: true)
+        }
+        if let stone = app.protectedStore.pendingTombstones[id] {
+            return syncProtectedTombstoneRecord(
+                id: id, stone: stone, deviceID: app.store.deviceID)
+        }
+        return nil
+    }
+
+    private func record(for item: ClipItem, deleted: Bool) -> SyncClipRecord {
+        guard let app else {
+            return syncRecord(from: item, image: nil, fileSize: nil,
+                              deviceID: identity.deviceID, deleted: deleted)
+        }
+        var image: SyncImageRef?
+        if item.kind == "image", !deleted {
+            image = imageRef(for: item)
+        }
+        var fileSize: Int?
+        if item.kind == "file", let path = item.filePath,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let size = attrs[.size] as? NSNumber {
+            fileSize = size.intValue
+        }
+        return syncRecord(from: item, image: image, fileSize: fileSize,
+                          deviceID: app.store.deviceID, deleted: deleted)
+    }
+
+    // The image ref for the link: bytes are addressed by
+    // their SHA-256 and fetched with blobWant, so the
+    // ref's file key is just "<sha>.<ext>".
+    private func imageRef(for item: ClipItem) -> SyncImageRef? {
+        guard let app else { return nil }
+        if let name = item.imageFile {
+            let url = app.store.imagesDir.appendingPathComponent(name)
+            if let hash = fileHash(url) {
+                let ext = (name as NSString).pathExtension.lowercased()
+                return SyncImageRef(
+                    file: "\(hash).\(ext.isEmpty ? "png" : ext)",
+                    sha256: hash, width: nil, height: nil)
+            }
+        }
+        if let sha = item.remoteImageSHA256 {
+            return SyncImageRef(file: item.remoteImageKey ?? "\(sha).png",
+                                sha256: sha, width: nil, height: nil)
+        }
+        return nil
+    }
+
+    private func fileHash(_ url: URL) -> String? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? -1
+        let modified = (attrs?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? -1
+        if let cached = imageHashCache[url.path],
+           cached.size == size, cached.modified == modified {
+            return cached.hash
+        }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let hash = sha256Hex(data)
+        imageHashCache[url.path] = (size, modified, hash)
+        return hash
+    }
+
+    // Apply incoming records with the same routing the
+    // cloud pull uses: Protected envelopes are held
+    // sealed, tombstones delete, everything else merges
+    // last-writer-wins. Returns how many changed state.
+    @discardableResult
+    func applyRecords(_ records: [SyncClipRecord]) -> Int {
+        guard let app else { return 0 }
+        var localDigest = Dictionary(
+            currentRecords().map { ($0.id, linkDigestEntry(for: $0)) },
+            uniquingKeysWith: { first, _ in first })
+        var changed = 0
+        app.protectedStore.purgeExpiredSensitive()
+        for record in records where record.schema == 1 {
+            guard linkShouldApply(incoming: record, local: localDigest[record.id])
+            else { continue }
+            localDigest[record.id] = linkDigestEntry(for: record)
+            switch protectedRoute(record: record,
+                                  heldIDs: app.protectedStore.heldIDs) {
+            case .protectedTombstone:
+                app.protectedStore.remove(id: record.id)
+                app.protectedStore.clearPendingTombstone(id: record.id)
+                changed += 1
+            case .store:
+                if app.protectedStore.upsert(record: record) { changed += 1 }
+                if app.store.items.contains(where: { $0.id == record.id }) {
+                    app.store.items.removeAll { $0.id == record.id }
+                    changed += 1
+                }
+            case .removeAndNormal, .normal, .ordinaryTombstone:
+                if record.protected == nil {
+                    app.protectedStore.remove(id: record.id)
+                }
+                if record.deleted {
+                    let hadItem = app.store.items.contains { $0.id == record.id }
+                    let hadStone = app.store.tombstones.contains { $0.id == record.id }
+                    app.store.applyRemoteDeletion(clipItem(from: record))
+                    if hadItem || !hadStone { changed += 1 }
+                } else {
+                    var item = clipItem(from: record)
+                    // Keep a local image file when the bytes
+                    // are already here under the same hash.
+                    if let local = app.store.items.first(where: { $0.id == record.id }),
+                       let localName = local.imageFile,
+                       local.remoteImageSHA256 == record.image?.sha256 {
+                        item.imageFile = localName
+                        item.contentHash = local.contentHash
+                    } else if let sha = record.image?.sha256,
+                              let name = localImageName(forHash: sha) {
+                        item.imageFile = name
+                    }
+                    app.store.tombstones.removeAll { $0.id == record.id }
+                    if let idx = app.store.items.firstIndex(where: { $0.id == record.id }) {
+                        app.store.items[idx] = item
+                    } else {
+                        app.store.items.append(item)
+                    }
+                    changed += 1
+                }
+            }
+        }
+        if changed > 0 {
+            app.store.items.sort { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                return a.createdAt > b.createdAt
+            }
+            app.store.save()
+        }
+        return changed
+    }
+
+    // MARK: Blobs (image bytes + Protected ciphertext)
+
+    var blobDirectory: URL? {
+        app?.store.baseDir.appendingPathComponent("link-blobs", isDirectory: true)
+    }
+
+    func localBlob(hash: String) -> Data? {
+        guard let dir = blobDirectory else { return nil }
+        return try? Data(contentsOf: dir.appendingPathComponent(hash))
+    }
+
+    private func localImageName(forHash hash: String) -> String? {
+        guard let app else { return nil }
+        let names = (try? FileManager.default.contentsOfDirectory(
+            atPath: app.store.imagesDir.path)) ?? []
+        return names.first { $0.hasPrefix(hash + ".") }
+    }
+
+    // Hashes we hold records for but not bytes: image
+    // clips without a local file, Protected clips whose
+    // ciphertext blob is not on this Mac.
+    func missingBlobHashes() -> [String] {
+        guard let app else { return [] }
+        var missing: Set<String> = []
+        for item in app.store.items where item.kind == "image" {
+            guard let sha = item.remoteImageSHA256 else { continue }
+            if let name = item.imageFile,
+               FileManager.default.fileExists(
+                atPath: app.store.imagesDir.appendingPathComponent(name).path) {
+                continue
+            }
+            if localImageName(forHash: sha) == nil, localBlob(hash: sha) == nil {
+                missing.insert(sha)
+            }
+        }
+        for clip in app.protectedStore.clips {
+            if let blob = clip.envelope.blob, localBlob(hash: blob.sha256) == nil {
+                missing.insert(blob.sha256)
+            }
+        }
+        return Array(missing)
+    }
+
+    // Serve one blob by hash: Protected ciphertext from
+    // the link-blob store, image bytes from the images
+    // folder. A blob we do not have is simply not sent;
+    // the peer asks again next round.
+    private func sendBlob(_ session: LinkSession, hash: String) {
+        guard let data = localBlob(hash: hash) ?? imageData(forHash: hash)
+        else { return }
+        var offset = 0
+        while true {
+            let end = min(offset + linkBlobChunkBytes, data.count)
+            let chunk = data.subdata(in: offset ..< end)
+            let isFinal = end >= data.count
+            sendMessage(session, ["t": "blob", "hash": hash, "offset": offset,
+                                  "dataB64": chunk.base64EncodedString(),
+                                  "final": isFinal])
+            if isFinal { break }
+            offset = end
+        }
+    }
+
+    private func imageData(forHash hash: String) -> Data? {
+        guard let app else { return nil }
+        if let name = localImageName(forHash: hash) {
+            return try? Data(contentsOf:
+                app.store.imagesDir.appendingPathComponent(name))
+        }
+        // An image clip whose file is not named by hash:
+        // find it through the record's ref.
+        for item in app.store.items where item.kind == "image" {
+            if imageRef(for: item)?.sha256 == hash, let name = item.imageFile {
+                return try? Data(contentsOf:
+                    app.store.imagesDir.appendingPathComponent(name))
+            }
+        }
+        return nil
+    }
+
+    private func receiveBlob(_ session: LinkSession, message: [String: Any]) {
+        guard let hash = message["hash"] as? String,
+              let offset = message["offset"] as? Int,
+              let b64 = message["dataB64"] as? String,
+              let chunk = Data(base64Encoded: b64),
+              let isFinal = message["final"] as? Bool
+        else { return }
+        var assembled = session.partialBlobs[hash] ?? Data()
+        guard offset == assembled.count else {
+            session.partialBlobs.removeValue(forKey: hash)
+            return
+        }
+        assembled.append(chunk)
+        if !isFinal {
+            session.partialBlobs[hash] = assembled
+            return
+        }
+        session.partialBlobs.removeValue(forKey: hash)
+        // Digest-verified on receipt, always: a blob that
+        // does not hash to its address is dropped.
+        guard sha256Hex(assembled) == hash.lowercased() else { return }
+        storeBlob(assembled, hash: hash)
+    }
+
+    private func storeBlob(_ data: Data, hash: String) {
+        guard let app, let dir = blobDirectory else { return }
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        try? data.write(to: dir.appendingPathComponent(hash), options: .atomic)
+        // An image clip waiting on these bytes gets its
+        // file now, named by hash like the cloud fetch.
+        var touched = false
+        for idx in app.store.items.indices
+        where app.store.items[idx].kind == "image"
+            && app.store.items[idx].remoteImageSHA256 == hash
+            && app.store.items[idx].imageFile == nil {
+            let ext = app.store.items[idx].remoteImageKey
+                .map { ($0 as NSString).pathExtension.lowercased() } ?? ""
+            let name = "\(hash).\(ext.isEmpty ? "png" : ext)"
+            let url = app.store.imagesDir.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try? data.write(to: url)
+            }
+            app.store.items[idx].imageFile = name
+            app.store.items[idx].contentHash = fnvHash(data)
+            touched = true
+        }
+        if touched {
+            app.store.save()
+            app.refreshList()
+        }
+    }
+}
+
+// QR image for the pairing shortcut: encodes
+// clipkeep://link?code=XXXX-XXXX&id=<deviceId>.
+func linkQRCodeImage(payload: String, size: CGFloat = 160) -> NSImage? {
+    guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let output = filter.outputImage else { return nil }
+    let scale = size / output.extent.width
+    let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    let rep = NSCIImageRep(ciImage: scaled)
+    let image = NSImage(size: rep.size)
+    image.addRepresentation(rep)
+    return image
+}
+
+func linkQRPayload(code normalized: String, deviceID: String) -> String {
+    "clipkeep://link?code=\(linkDisplayCode(normalized))&id=\(deviceID)"
+}
+
 // MARK: - App
 
 // Borderless panel window (v2.10.0): a .borderless NSWindow
@@ -5928,6 +7911,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // key lives only here, in memory, while the Protected
     // window is open — closing it relocks the vault.
     let protectedStore = ProtectedStore()
+    let linkManager = DeviceLinkManager()
+    var settingsLinkStack: NSStackView?
+    var settingsLinkCodeField: NSTextField?
+    var settingsLinkManualField: NSTextField?
+    var settingsLinkSelectedPeerID: String?
     var protectedWindow: NSWindow?
     var protectedPassField: NSSecureTextField?
     var protectedStatusLabel: NSTextField?
@@ -6141,6 +8129,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
             self?.refreshSyncView()
             self?.refreshSettingsAccount()
         }
+        linkManager.app = self
+        linkManager.onStateChange = { [weak self] in
+            self?.refreshLinkedDevices()
+        }
+        // A linked device should be able to find this Mac
+        // without Settings open; with nothing pinned, the
+        // listener stays off until the Linked Devices tab
+        // is opened (the advertisement carries this Mac's
+        // name to the Wi-Fi).
+        linkManager.startIfPinned()
         refreshSyncView()
         auth.refreshIfNeeded()
         checkForUpdate()
@@ -6813,6 +8811,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
     // because a secret must never reach the wire.
     func noteSyncMutation(_ id: String) {
         syncEngine.enqueue(id)
+        linkManager.noteLocalMutation(id)
     }
 
     // Style D on the capture path (v2.14.0): a clip captured
@@ -13342,7 +15341,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         acctItem.view = account
         tabs.addTabViewItem(acctItem)
 
+        // Linked Devices (device linking v1): pair over
+        // the local Wi-Fi, no account. The tab's content
+        // is rebuilt by refreshLinkedDevices() from the
+        // link manager's state.
+        let linkedScroll = NSScrollView()
+        linkedScroll.hasVerticalScroller = true
+        linkedScroll.drawsBackground = false
+        let linked = NSView()
+        linked.translatesAutoresizingMaskIntoConstraints = false
+        linkedScroll.documentView = linked
+        NSLayoutConstraint.activate([
+            linked.widthAnchor.constraint(equalTo: linkedScroll.widthAnchor),
+            linked.topAnchor.constraint(equalTo: linkedScroll.topAnchor),
+        ])
+        let linkStack = settingsStack(in: linked)
+        linkStack.bottomAnchor.constraint(
+            equalTo: linked.bottomAnchor, constant: -16).isActive = true
+        settingsLinkStack = linkStack
+        let linkItem = NSTabViewItem()
+        linkItem.label = "Linked Devices"
+        linkItem.view = linkedScroll
+        tabs.addTabViewItem(linkItem)
+
         settingsWindow = window
+        refreshLinkedDevices()
     }
 
     func syncSettingsControls() {
@@ -13376,6 +15399,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
         refreshSettingsUpdateStatus()
         refreshSettingsExclusionsList()
         refreshSettingsAccount()
+        refreshLinkedDevices()
     }
 
     // Selection states for the Visual Gallery controls,
@@ -14342,6 +16366,297 @@ final class AppController: NSObject, NSApplicationDelegate, NSSearchFieldDelegat
                 alert.runModal()
             }
         }
+    }
+}
+
+// MARK: - Linked Devices settings UI
+//
+// Settings → Linked Devices. The tab is rebuilt from
+// DeviceLinkManager's state on every change; the copy
+// is the protocol's honest copy verbatim where the
+// spec gives it.
+
+extension AppController {
+    private func linkLabel(_ text: String, size: CGFloat = 12,
+                           bold: Bool = false, secondary: Bool = false) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = bold ? NSFont.boldSystemFont(ofSize: size)
+                          : NSFont.systemFont(ofSize: size)
+        if secondary { label.textColor = .secondaryLabelColor }
+        label.preferredMaxLayoutWidth = 460
+        return label
+    }
+
+    private func linkButton(_ title: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        return button
+    }
+
+    func refreshLinkedDevices() {
+        guard let stack = settingsLinkStack else { return }
+        // Don't rebuild under a half-typed code: discovery
+        // updates arrive on their own schedule and would
+        // steal the field's focus mid-entry.
+        if case .idle = linkManager.uiState,
+           settingsLinkCodeField?.currentEditor() != nil {
+            return
+        }
+        // Opening the tab is what turns discovery on when
+        // nothing is pinned yet.
+        if settingsWindow?.isVisible == true { linkManager.start() }
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        stack.addArrangedSubview(linkLabel(
+            "Link a device — no account, stays on your Wi-Fi.", size: 13, bold: true))
+        stack.addArrangedSubview(linkLabel(
+            "Both devices must be on the same Wi-Fi. Clips go directly between them — nothing is stored in ClipKeep's cloud, and there's no backup. Cloud sync stays available separately.",
+            secondary: true))
+        stack.addArrangedSubview(linkLabel(
+            "Other people on this Wi-Fi can see this device's name (\(linkManager.deviceName)).",
+            size: 11.5, secondary: true))
+        if linkManager.listenerFailed {
+            stack.addArrangedSubview(linkLabel(
+                "ClipKeep couldn't start listening on this Wi-Fi. Check System Settings → Privacy & Security → Local Network, and allow ClipKeep."))
+        }
+
+        switch linkManager.uiState {
+        case .idle:
+            addLinkEntryChoices(to: stack)
+        case .showingCode(let display, let secondsLeft):
+            let codeLabel = linkLabel(display, size: 28, bold: true)
+            codeLabel.font = NSFont.monospacedSystemFont(ofSize: 28, weight: .bold)
+            stack.addArrangedSubview(codeLabel)
+            if let qr = linkQRCodeImage(payload: linkQRPayload(
+                code: linkNormalizeCode(display),
+                deviceID: linkManager.identity.deviceID)) {
+                let imageView = NSImageView(image: qr)
+                imageView.widthAnchor.constraint(equalToConstant: 160).isActive = true
+                imageView.heightAnchor.constraint(equalToConstant: 160).isActive = true
+                stack.addArrangedSubview(imageView)
+            }
+            stack.addArrangedSubview(linkLabel(
+                "On the other device, open Settings → Linked Devices and enter this code, or scan the QR code. This Mac is listening on port \(linkManager.listeningPort) if you need to type its address instead.",
+                secondary: true))
+            stack.addArrangedSubview(linkLabel(
+                "Code expires in \(secondsLeft / 60):\(String(format: "%02d", secondsLeft % 60)).",
+                secondary: true))
+            stack.addArrangedSubview(linkButton(
+                "Cancel", action: #selector(linkCancelCodeClicked)))
+        case .connecting(let peerName):
+            stack.addArrangedSubview(linkLabel("Connecting to \(peerName)…"))
+            stack.addArrangedSubview(linkButton(
+                "Cancel", action: #selector(linkDisconnectClicked)))
+        case .awaitingConfirm(let words, let peerName):
+            stack.addArrangedSubview(linkLabel(
+                "Check these words match on \(peerName):", bold: true))
+            let wordsLabel = linkLabel(words.joined(separator: "  "), size: 18, bold: true)
+            stack.addArrangedSubview(wordsLabel)
+            stack.addArrangedSubview(linkLabel(
+                "Only confirm if the same four words show on both devices. If they don't match, someone else on this Wi-Fi may be in between — reject and try again.",
+                secondary: true))
+            let row = NSStackView(views: [
+                linkButton("Words match — link", action: #selector(linkConfirmClicked)),
+                linkButton("Reject", action: #selector(linkRejectClicked)),
+            ])
+            row.orientation = .horizontal
+            row.spacing = 8
+            stack.addArrangedSubview(row)
+        case .syncing(let peerName):
+            stack.addArrangedSubview(linkLabel("Syncing with \(peerName)…"))
+        case .message(let text), .error(let text):
+            stack.addArrangedSubview(linkLabel(text))
+            addLinkEntryChoices(to: stack)
+        }
+
+        // Linked devices list.
+        if !linkManager.pinnedPeers.isEmpty {
+            stack.addArrangedSubview(linkLabel("Linked devices", size: 13, bold: true))
+            for peer in linkManager.pinnedPeers {
+                let lastSync = peer.lastSync.map {
+                    "Last synced \(linkRelativeTime($0))"
+                } ?? "Not synced yet"
+                let connected = linkManager.activePeerDeviceID == peer.deviceID
+                stack.addArrangedSubview(linkLabel(
+                    "\(peer.name) (\(peer.platform)) — \(connected ? "connected now" : lastSync)"))
+                let syncButton = linkButton("Sync now",
+                                            action: #selector(linkSyncNowClicked(_:)))
+                syncButton.identifier = NSUserInterfaceItemIdentifier(peer.deviceID)
+                let unpairButton = linkButton("Unpair…",
+                                              action: #selector(linkUnpairClicked(_:)))
+                unpairButton.identifier = NSUserInterfaceItemIdentifier(peer.deviceID)
+                let row = NSStackView(views: [syncButton, unpairButton])
+                row.orientation = .horizontal
+                row.spacing = 8
+                stack.addArrangedSubview(row)
+            }
+            stack.addArrangedSubview(linkLabel(
+                "Unpairing stops future sync. Clips already on the other device stay there.",
+                size: 11.5, secondary: true))
+        }
+    }
+
+    private func addLinkEntryChoices(to stack: NSStackView) {
+        let showButton = linkButton("Show a code on this Mac",
+                                    action: #selector(linkShowCodeClicked))
+        stack.addArrangedSubview(showButton)
+        stack.addArrangedSubview(linkLabel(
+            "Or enter the code shown on the other device:", bold: true))
+
+        // Discovered devices to connect to.
+        let candidates = linkManager.discovered.filter {
+            linkManager.peerStore.peer(deviceID: $0.deviceID) == nil
+        }
+        if candidates.isEmpty {
+            stack.addArrangedSubview(linkLabel(
+                "No other ClipKeep devices found on this Wi-Fi yet. Open ClipKeep on the other device and show a code there, or type its address below.",
+                secondary: true))
+        } else {
+            for peer in candidates {
+                let selected = settingsLinkSelectedPeerID == peer.deviceID
+                let button = linkButton(
+                    "\(selected ? "●" : "○") \(peer.name) (\(peer.platform))",
+                    action: #selector(linkSelectPeerClicked(_:)))
+                button.identifier = NSUserInterfaceItemIdentifier(peer.deviceID)
+                stack.addArrangedSubview(button)
+            }
+            if settingsLinkSelectedPeerID == nil, candidates.count == 1 {
+                settingsLinkSelectedPeerID = candidates[0].deviceID
+            }
+        }
+
+        let codeField = NSTextField()
+        codeField.placeholderString = "XXXX-XXXX"
+        codeField.font = NSFont.monospacedSystemFont(ofSize: 15, weight: .semibold)
+        codeField.alignment = .center
+        codeField.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        codeField.target = self
+        codeField.action = #selector(linkConnectClicked)
+        // Preserve a half-typed code across rebuilds.
+        codeField.stringValue = settingsLinkCodeField?.stringValue ?? ""
+        settingsLinkCodeField = codeField
+        let connectRow = NSStackView(views: [
+            codeField,
+            linkButton("Link", action: #selector(linkConnectClicked)),
+        ])
+        connectRow.orientation = .horizontal
+        connectRow.spacing = 8
+        stack.addArrangedSubview(connectRow)
+
+        let manualField = NSTextField()
+        manualField.placeholderString = "Address, e.g. 192.168.1.20:\(linkDefaultPort)"
+        manualField.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        manualField.stringValue = settingsLinkManualField?.stringValue ?? ""
+        settingsLinkManualField = manualField
+        let manualRow = NSStackView(views: [
+            manualField,
+            linkButton("Link by address", action: #selector(linkManualConnectClicked)),
+        ])
+        manualRow.orientation = .horizontal
+        manualRow.spacing = 8
+        stack.addArrangedSubview(manualRow)
+        stack.addArrangedSubview(linkLabel(
+            "Use the address only if the device doesn't appear above — some Wi-Fi networks block discovery. The other device shows its port with its code.",
+            size: 11.5, secondary: true))
+    }
+
+    private func linkRelativeTime(_ timestamp: Double) -> String {
+        let seconds = Date().timeIntervalSince1970 - timestamp
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) min ago" }
+        if seconds < 86_400 { return "\(Int(seconds / 3600)) hr ago" }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter.string(from: Date(timeIntervalSince1970: timestamp))
+    }
+
+    @objc func linkShowCodeClicked() {
+        linkManager.showPairingCode()
+    }
+
+    @objc func linkCancelCodeClicked() {
+        linkManager.cancelPairingCode()
+        refreshLinkedDevices()
+    }
+
+    @objc func linkDisconnectClicked() {
+        linkManager.disconnect()
+        refreshLinkedDevices()
+    }
+
+    @objc func linkSelectPeerClicked(_ sender: NSButton) {
+        settingsLinkSelectedPeerID = sender.identifier?.rawValue
+        refreshLinkedDevices()
+    }
+
+    @objc func linkConnectClicked() {
+        let code = settingsLinkCodeField?.stringValue ?? ""
+        guard linkNormalizeCode(code).count == 8 else {
+            linkManager.reportUIError("Enter the 8-character code shown on the other device.")
+            return
+        }
+        guard let selected = settingsLinkSelectedPeerID,
+              let peer = linkManager.discovered.first(where: { $0.deviceID == selected })
+        else {
+            linkManager.reportUIError("That device isn't on this Wi-Fi any more. Check both devices are on the same Wi-Fi, with ClipKeep open on both.")
+            return
+        }
+        linkManager.connect(to: peer, enteredCode: code)
+    }
+
+    @objc func linkManualConnectClicked() {
+        let code = settingsLinkCodeField?.stringValue ?? ""
+        guard linkNormalizeCode(code).count == 8 else {
+            linkManager.reportUIError("Enter the 8-character code shown on the other device.")
+            return
+        }
+        let address = (settingsLinkManualField?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let parts = address.split(separator: ":", maxSplits: 1)
+        guard let host = parts.first, !host.isEmpty else {
+            linkManager.reportUIError("Type the other device's address, like 192.168.1.20:\(linkDefaultPort).")
+            return
+        }
+        let port = parts.count > 1 ? UInt16(parts[1]) ?? linkDefaultPort
+                                   : linkDefaultPort
+        linkManager.connectManual(host: String(host), port: port, enteredCode: code)
+    }
+
+    @objc func linkConfirmClicked() {
+        linkManager.confirmPairing()
+    }
+
+    @objc func linkRejectClicked() {
+        linkManager.rejectPairing()
+    }
+
+    @objc func linkSyncNowClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let peer = linkManager.peerStore.peer(deviceID: id) else { return }
+        linkManager.syncNow(peer: peer)
+    }
+
+    @objc func linkUnpairClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let peer = linkManager.peerStore.peer(deviceID: id) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Unpair \(peer.name)?"
+        alert.informativeText = "Unpairing stops future sync. Clips already on the other device stay there."
+        alert.addButton(withTitle: "Unpair")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            linkManager.unpair(peer: peer)
+        }
+    }
+}
+
+extension DeviceLinkManager {
+    func reportUIError(_ text: String) {
+        uiState = .error(text)
     }
 }
 
