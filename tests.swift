@@ -2347,9 +2347,29 @@ struct ClipKeepTests {
                 check("link: wrong code proof refused",
                       !linkCodeProofMatches(proof: linkProof, code: "K7QX4MNQ",
                                             transcript: linkTranscriptValue))
-                checkEqual("link: A confirm signature",
-                           linkAId.sign(linkTranscriptValue).map(linkHex),
-                           "1365ac904c657057c3d80fa5297e717c22e4a566648f03212a50d3e2d663f6e8299b1a8aa50a74c1ea1baee4c545b943ac08a97385869206fae1e203e10d4b0e")
+                // CryptoKit's Ed25519 signing is randomized,
+                // so the Mac cannot reproduce the pinned
+                // (deterministic, Android/Node) signature
+                // byte-for-byte — it produces a different
+                // valid signature each time, and peers only
+                // verify. Assert that shape here, and below
+                // that the pinned signature itself verifies
+                // against A's key (cross-platform proof).
+                let linkASig = linkAId.sign(linkTranscriptValue)
+                checkEqual("link: A confirm signature is 64 bytes",
+                           linkASig?.count, 64)
+                check("link: A confirm signature verifies under A",
+                      linkASig.map {
+                          LinkIdentity.verify(
+                            signature: $0, message: linkTranscriptValue,
+                            publicKey: linkAId.publicKeyData)
+                      } ?? false)
+                check("link: A confirm signature refused under B",
+                      !(linkASig.map {
+                          LinkIdentity.verify(
+                            signature: $0, message: linkTranscriptValue,
+                            publicKey: linkBId.publicKeyData)
+                      } ?? true))
                 check("link: confirm signature verifies",
                       LinkIdentity.verify(
                         signature: linkData(fromHex: "1365ac904c657057c3d80fa5297e717c22e4a566648f03212a50d3e2d663f6e8299b1a8aa50a74c1ea1baee4c545b943ac08a97385869206fae1e203e10d4b0e")!,
