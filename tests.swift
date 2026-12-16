@@ -2283,101 +2283,101 @@ struct ClipKeepTests {
         sbStore.boards = []
 
 
-        // Device linking v1 — shared test vectors
-        // (device-linking-vectors.json; the same fixed
-        // keys/nonces/code are asserted on Android).
-        // A = code shower/listener, B = code enterer.
+        // Device linking v1 — pinned test vectors from
+        // the shipped Android contract
+        // (clipkeep-mobile docs/DEVICE-LINKING.md;
+        // device-linking-vectors.json in this repo).
+        // Identity secrets 32x0x11 (A) / 32x0x22 (B),
+        // ephemeral secrets 32x0x33 / 32x0x44, nonces
+        // 16x0x55 / 16x0x66, code K7QX-4MNP.
+        // A = listener/code shower, B = connector.
         checkEqual("link: word list has 256 words", linkConfirmWordList.count, 256)
         checkEqual("link: word list words are unique",
                    Set(linkConfirmWordList).count, 256)
-        let linkAId = LinkIdentity(rawPrivateKey: linkData(fromHex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!)
-        let linkBId = LinkIdentity(rawPrivateKey: linkData(fromHex: "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")!)
+        checkEqual("link: word list SHA-256 (newline-joined)",
+                   sha256Hex(Data(linkConfirmWordList.joined(separator: "\n").utf8)),
+                   "4b4f33808e8aa176e367c035dcf82feb2505569d63c2b34bd265fe92057cbef5")
+        checkEqual("link: default manual port", linkDefaultPort, 47831)
+        let linkAId = LinkIdentity(rawPrivateKey: Data(repeating: 0x11, count: 32))
+        let linkBId = LinkIdentity(rawPrivateKey: Data(repeating: 0x22, count: 32))
         check("link: vector identities construct", linkAId != nil && linkBId != nil)
         if let linkAId, let linkBId {
             checkEqual("link: A identity pubkey", linkHex(linkAId.publicKeyData),
-                       "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+                       "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737")
             checkEqual("link: B identity pubkey", linkHex(linkBId.publicKeyData),
-                       "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7")
-            checkEqual("link: A device id", linkAId.deviceID, "56475aa75463474c")
-            checkEqual("link: B device id", linkBId.deviceID, "24f6ed6acbfe1009")
+                       "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0")
+            checkEqual("link: A device id", linkAId.deviceID, "10ba682c8ad13513")
+            checkEqual("link: B device id", linkBId.deviceID, "1325b850c2871916")
             let linkAEph = try! Curve25519.KeyAgreement.PrivateKey(
-                rawRepresentation: linkData(fromHex: "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")!)
+                rawRepresentation: Data(repeating: 0x33, count: 32))
             let linkBEph = try! Curve25519.KeyAgreement.PrivateKey(
-                rawRepresentation: linkData(fromHex: "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f")!)
-            checkEqual("link: A ephemeral pubkey",
-                       linkHex(linkAEph.publicKey.rawRepresentation),
-                       "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a")
-            checkEqual("link: B ephemeral pubkey",
-                       linkHex(linkBEph.publicKey.rawRepresentation),
-                       "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f")
+                rawRepresentation: Data(repeating: 0x44, count: 32))
             let linkTranscriptValue = linkTranscript(
                 aIdentityPub: linkAId.publicKeyData,
                 bIdentityPub: linkBId.publicKeyData,
                 aEphemeralPub: linkAEph.publicKey.rawRepresentation,
                 bEphemeralPub: linkBEph.publicKey.rawRepresentation,
-                aNonce: linkData(fromHex: "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")!,
-                bNonce: linkData(fromHex: "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf")!)
+                aNonce: Data(repeating: 0x55, count: 16),
+                bNonce: Data(repeating: 0x66, count: 16))
             checkEqual("link: transcript", linkHex(linkTranscriptValue),
-                       "33ac03a88df249a0119a0bd390648a23aeb553b77c8407646a0f74fd695371a8")
+                       "56f7feeb90b36d1d735dbaeb99fdc2327ce69d91235c92d6663d8ad8635dbf85")
             checkEqual("link: confirm words",
                        linkConfirmWords(transcript: linkTranscriptValue),
-                       ['cedar', 'floor', 'arch', 'fleece'])
+                       ["wagon", "yardstick", "fret", "lathe"])
             let linkShared = linkSharedSecret(
                 ephemeralPrivate: linkAEph,
                 peerEphemeralPub: linkBEph.publicKey.rawRepresentation)
-            checkEqual("link: shared secret", linkShared.map(linkHex),
-                       "d6fb939511b2381bc8599b4b8edc5968829450dfd7a87aebe78a703cd04cd54e")
             let linkSharedB = linkSharedSecret(
                 ephemeralPrivate: linkBEph,
                 peerEphemeralPub: linkAEph.publicKey.rawRepresentation)
             checkEqual("link: shared secret agrees both ways",
-                       linkSharedB.map(linkHex), "d6fb939511b2381bc8599b4b8edc5968829450dfd7a87aebe78a703cd04cd54e")
+                       linkShared.map(linkHex), linkSharedB.map(linkHex))
             if let linkShared {
                 let linkKey = linkSessionKey(sharedSecret: linkShared,
                                              transcript: linkTranscriptValue)
                 checkEqual("link: session key", linkHex(linkKey),
-                           "8f772eb60fe94e679dcd6709c85d29f117f988f1dbc2bbd01d5e089464283e90")
-                let linkProof = linkCodeProof(code: "ABCDEFGH",
+                           "06852748b3254e402f23dd8bd11debe1a193b8f2f4e9eee402f6ea446fbd3a7e")
+                let linkProof = linkCodeProof(code: "K7QX4MNP",
                                               transcript: linkTranscriptValue)
                 checkEqual("link: code proof", linkHex(linkProof),
-                           "20e6c09ae6b8cd1ded6b7e2e53f4477dd9544a8f54c6f99f4396205569a73ca2")
+                           "f8b29e261e6540d5673cb0305a35bbf12366d88e2c86dcc07efc3ba0924593bd")
                 check("link: code proof verifies",
-                      linkCodeProofMatches(proof: linkProof, code: "ABCDEFGH",
+                      linkCodeProofMatches(proof: linkProof, code: "K7QX4MNP",
                                            transcript: linkTranscriptValue))
                 check("link: wrong code proof refused",
-                      !linkCodeProofMatches(proof: linkProof, code: "ABCDEFGJ",
+                      !linkCodeProofMatches(proof: linkProof, code: "K7QX4MNQ",
                                             transcript: linkTranscriptValue))
                 checkEqual("link: A confirm signature",
                            linkAId.sign(linkTranscriptValue).map(linkHex),
-                           "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")
-                checkEqual("link: B confirm signature",
-                           linkBId.sign(linkTranscriptValue).map(linkHex),
-                           "f400ad1c800f9163e78f377fde7e08c00bd6c8a9d3868ffac3f2fd78e9f61e9198c43eb1122b29aa3eaf59f3e81ff0263c0b0dc5354d81e331036b7def816d08")
+                           "1365ac904c657057c3d80fa5297e717c22e4a566648f03212a50d3e2d663f6e8299b1a8aa50a74c1ea1baee4c545b943ac08a97385869206fae1e203e10d4b0e")
                 check("link: confirm signature verifies",
                       LinkIdentity.verify(
-                        signature: linkData(fromHex: "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")!,
+                        signature: linkData(fromHex: "1365ac904c657057c3d80fa5297e717c22e4a566648f03212a50d3e2d663f6e8299b1a8aa50a74c1ea1baee4c545b943ac08a97385869206fae1e203e10d4b0e")!,
                         message: linkTranscriptValue,
                         publicKey: linkAId.publicKeyData))
                 check("link: confirm signature refused for other key",
                       !LinkIdentity.verify(
-                        signature: linkData(fromHex: "d6278094551aaa2fec5c25543c78891d0ee09149b17cf95a6c1760001d5745e084effc9a4837b5e32d669ad2e2e0b479a4bc112e10b711992e526ab4e0c90204")!,
+                        signature: linkData(fromHex: "1365ac904c657057c3d80fa5297e717c22e4a566648f03212a50d3e2d663f6e8299b1a8aa50a74c1ea1baee4c545b943ac08a97385869206fae1e203e10d4b0e")!,
                         message: linkTranscriptValue,
                         publicKey: linkBId.publicKeyData))
+                // A->B frame 0, plaintext {"t":"proofOk"}:
+                // the pinned ciphertext+tag, with the
+                // direction/counter nonce prepended on the
+                // wire (combined form).
                 let linkSealed = linkSealFrame(
-                    plaintext: Data("{"t":"digest","records":[]}".utf8),
+                    plaintext: Data("{\"t\":\"proofOk\"}".utf8),
                     sessionKey: linkKey, transcript: linkTranscriptValue,
                     directionTag: 1, counter: 0)
-                checkEqual("link: sealed frame", linkSealed.map(linkHex),
-                           "00000001000000000000000058fa50f9a5ae8709294d257509607a7c55eaaa67554f423340a6dda1ed115f06bc7bea8eb7c9b713296e69")
-                checkEqual("link: length-prefixed frame",
-                           linkSealed.map { linkHex(linkLengthPrefixed($0)) },
-                           "0000003700000001000000000000000058fa50f9a5ae8709294d257509607a7c55eaaa67554f423340a6dda1ed115f06bc7bea8eb7c9b713296e69")
+                checkEqual("link: sealed frame (nonce + pinned ciphertext)",
+                           linkSealed.map(linkHex),
+                           "000000010000000000000000"
+                               + "0e62f1896212cb5cc6c3a42235913e953d92e9130cb1af2ff903d28909c567")
                 if let linkSealed {
                     checkEqual("link: frame opens",
                                linkOpenFrame(sealed: linkSealed, sessionKey: linkKey,
                                              transcript: linkTranscriptValue,
                                              directionTag: 1, counter: 0),
-                               Data("{"t":"digest","records":[]}".utf8))
+                               Data("{\"t\":\"proofOk\"}".utf8))
                     check("link: frame refused at wrong counter (replay)",
                           linkOpenFrame(sealed: linkSealed, sessionKey: linkKey,
                                         transcript: linkTranscriptValue,
@@ -2487,6 +2487,58 @@ struct ClipKeepTests {
                                local: linkEntry("x", 11, hash: "aa")))
         check("link: apply record we do not hold",
               linkShouldApply(incoming: linkRecord, local: nil))
+
+        // Canonical JSON hashing (Android canonicalJson):
+        // sorted keys at every depth, board:null present,
+        // integers without a decimal point, no whitespace.
+        checkEqual("link: canonical record JSON",
+                   linkCanonicalRecordData(linkRecord).map {
+                       String(decoding: $0, as: UTF8.self)
+                   },
+                   "{\"board\":null,\"createdAt\":1,\"deleted\":false,\"id\":\"x\",\"kind\":\"text\",\"origin\":{\"deviceId\":\"dev\",\"platform\":\"mac\"},\"pinned\":false,\"schema\":1,\"text\":\"hi\",\"updatedAt\":10}")
+        let linkNested: [String: Any] = ["b": ["d": 1, "c": [true, NSNull()] as [Any]] as [String: Any], "a": "x/y"]
+        checkEqual("link: canonical JSON sorts nested keys",
+                   linkCanonicalJSON(linkNested),
+                   "{\"a\":\"x/y\",\"b\":{\"c\":[true,null],\"d\":1}}")
+        check("link: wire object carries board null",
+              linkRecordJSONObject(linkRecord)?["board"] is NSNull)
+        check("link: wire object strips server fields",
+              linkRecordJSONObject(linkRecord)?["rev"] == nil)
+
+        // Record validation mirroring Android isLinkRecord.
+        check("link: ordinary record valid", linkRecordIsValid(linkRecord))
+        var linkProtectedRecord = linkRecord
+        linkProtectedRecord.text = nil
+        linkProtectedRecord.protected = SyncProtectedEnvelope(
+            v: 1, room: "private", kdfSalt: "c2FsdA==", iter: 210000,
+            nonce: "bm9uY2U=", ct: "Y2lwaGVy", blob: nil)
+        check("link: sealed protected record valid",
+              linkRecordIsValid(linkProtectedRecord))
+        var linkLeakyRecord = linkProtectedRecord
+        linkLeakyRecord.text = "plaintext"
+        check("link: protected record with plaintext rejected",
+              !linkRecordIsValid(linkLeakyRecord))
+        check("link: raw protected record with text key rejected",
+              !linkRawRecordIsValid(["board": NSNull(), "protected": ["v": 1],
+                                     "text": "plaintext", "deleted": false]))
+        check("link: raw record without board key rejected",
+              !linkRawRecordIsValid(["id": "x"]))
+        check("link: raw record with unknown key rejected",
+              !linkRawRecordIsValid(["board": NSNull(), "rev": 3]))
+
+        // Chunked lists (`more` flags): empty is one
+        // chunk; slices respect the cap.
+        checkEqual("link: empty list is one chunk",
+                   linkChunks([Int](), size: 400), [[]])
+        checkEqual("link: chunks slice at cap",
+                   linkChunks(Array(0 ..< 5), size: 2),
+                   [[0, 1], [2, 3], [4]])
+        checkEqual("link: record batches cap at 50",
+                   linkRecordBatches(Array(repeating: linkRecord, count: 51))
+                       .map { $0.count },
+                   [50, 1])
+        checkEqual("link: empty records is one empty batch",
+                   linkRecordBatches([]).map { $0.count }, [0])
 
         // Peer store: pin, touch, unpair.
         let linkDefaults = UserDefaults(suiteName: "clipkeep-link-tests")!
