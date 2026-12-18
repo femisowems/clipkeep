@@ -11,7 +11,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -o "$APP/Contents/MacOS/ClipKeep" main.swift \
     -framework Cocoa -framework Carbon -framework ApplicationServices \
     -framework Vision -framework UniformTypeIdentifiers -framework ImageIO \
-    -framework AuthenticationServices -framework Security
+    -framework AuthenticationServices -framework Security \
+    -framework Network -framework CoreImage
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -25,9 +26,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>io.starterdev.clipkeep</string>
     <key>CFBundleVersion</key>
-    <string>2.26.1</string>
+    <string>2.27.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.26.1</string>
+    <string>2.27.0</string>
     <key>CFBundleExecutable</key>
     <string>ClipKeep</string>
     <key>CFBundlePackageType</key>
@@ -40,6 +41,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>11.0</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ClipKeep links your devices directly over your Wi-Fi so clips sync between them without an account. Other people on this Wi-Fi can see this device's name.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_clipkeep._tcp</string>
+    </array>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

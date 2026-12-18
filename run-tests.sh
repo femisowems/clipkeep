@@ -8,15 +8,39 @@
 # only entry point. An earlier version relied on a -D flag +
 # #if guard to compile the entry out; CI's compiler kept
 # seeing the entry anyway, so the strip is mechanical now.
-set -e
+#
+# On failure the first compiler errors / failed checks are
+# also emitted as GitHub Actions ::error:: annotations, so
+# the cause is visible in the check summary (and via the
+# check-runs annotations API) without opening the job log.
 cd "$(dirname "$0")"
 
 sed '/^\/\/ MARK: - Main/,$d' main.swift > .tests-main.swift
-trap 'rm -f .tests-main.swift clipkeep-tests' EXIT
+LOG="$(mktemp)"
+trap 'rm -f .tests-main.swift clipkeep-tests "$LOG"' EXIT
 
-swiftc -parse-as-library -O -o clipkeep-tests .tests-main.swift tests.swift \
+# Emit up to 10 lines matching $1 from the log as annotations.
+annotate() {
+    grep -E "$1" "$LOG" | head -n 10 | while IFS= read -r line; do
+        esc="$(printf '%s' "$line" | cut -c1-500 | sed 's/%/%25/g')"
+        echo "::error::$esc"
+    done
+}
+
+if ! swiftc -parse-as-library -O -o clipkeep-tests .tests-main.swift tests.swift \
     -framework Cocoa -framework Carbon -framework ApplicationServices \
     -framework Vision -framework UniformTypeIdentifiers -framework ImageIO \
-    -framework AuthenticationServices -framework Security
+    -framework AuthenticationServices -framework Security \
+    -framework Network -framework CoreImage >"$LOG" 2>&1; then
+    cat "$LOG"
+    annotate 'error:'
+    exit 1
+fi
+cat "$LOG"
 
-./clipkeep-tests
+if ! ./clipkeep-tests >"$LOG" 2>&1; then
+    cat "$LOG"
+    annotate '^(FAIL:|  expected:|  actual:)'
+    exit 1
+fi
+cat "$LOG"
