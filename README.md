@@ -179,6 +179,13 @@ Then drag `ClipKeep.app` into your Applications folder and launch
 it as described below.
 
 ## Installing
+
+![ClipKeep installer preview — Lagoon Light DMG window with ClipKeep.app, a drag arrow to Applications, and Uninstall ClipKeep.command](docs/installer-preview.svg)
+
+*Installer preview (Lagoon Light) — drag **ClipKeep.app** onto
+**Applications**. The DMG also carries **Uninstall
+ClipKeep.command** for a clean removal later.*
+
 **Watch the install** (1 min 42 s) — the whole first-time install, including the one-time macOS security approval:
 
 ![clipkeep-install-guide](https://github.com/user-attachments/assets/96b52e4f-2e7e-4e4f-b775-e8f7f102adc1)
@@ -206,6 +213,14 @@ it as described below.
 **Updating:** from v2.6.0 on, updates install themselves from the
 strip described above. On an older version, use the update banner's
 Download button and replace the app manually one last time.
+
+### Uninstalling
+
+Open the DMG again and double-click **Uninstall
+ClipKeep.command**. It removes the app and its preferences, and
+asks before touching your clips — keep them (so a reinstall picks
+up where you left off) or delete them with everything else.
+Nothing is deleted silently.
 
 ## How to use it
 
@@ -314,6 +329,7 @@ clipkeep/
 ├── AppIcon.icns         # bundled app icon (all macOS sizes)
 ├── AppIcon-1024.png     # icon source artwork
 ├── panel-warm.png       # the panel illustration (Warm Tint)
+├── docs/installer-preview.svg  # Lagoon Light DMG installer preview
 ├── LICENSE              # MIT
 └── README.md
 ```
