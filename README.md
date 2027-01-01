@@ -180,11 +180,14 @@ it as described below.
 
 ## Installing
 
-![ClipKeep installer preview — Lagoon Light DMG window with ClipKeep.app, a drag arrow to Applications, and Uninstall ClipKeep.command](docs/installer-preview.svg)
+![ClipKeep install animation — Lagoon Light DMG window opens, ClipKeep.app is dragged onto Applications, installed check, then first-launch right-click Open](docs/clipkeep-install.gif)
 
-*Installer preview (Lagoon Light) — drag **ClipKeep.app** onto
-**Applications**. The DMG also carries **Uninstall
-ClipKeep.command** for a clean removal later.*
+*Installer preview animation (Lagoon Light) — an illustration of the
+install, not a screen recording: open the DMG, drag **ClipKeep.app**
+onto **Applications**, then right-click → **Open** on first launch.
+The DMG also carries **Uninstall ClipKeep.command** for a clean
+removal later. Static version:
+[installer-preview.svg](docs/installer-preview.svg).*
 
 **Watch the install** (1 min 42 s) — the whole first-time install, including the one-time macOS security approval:
 
@@ -330,6 +333,7 @@ clipkeep/
 ├── AppIcon-1024.png     # icon source artwork
 ├── panel-warm.png       # the panel illustration (Warm Tint)
 ├── docs/installer-preview.svg  # Lagoon Light DMG installer preview
+├── docs/clipkeep-install.gif   # animated installer preview
 ├── LICENSE              # MIT
 └── README.md
 ```
