@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/femisowems/clipkeep/actions/workflows/build.yml"><img src="https://github.com/femisowems/clipkeep/actions/workflows/build.yml/badge.svg" alt="Build status"></a>
-  <a href="https://github.com/femisowems/clipkeep/releases"><img src="https://img.shields.io/badge/version-v2.27.0-e4572e" alt="Latest version"></a>
+  <a href="https://github.com/femisowems/clipkeep/releases"><img src="https://img.shields.io/badge/version-v2.28.0-e4572e" alt="Latest version"></a>
   <a href="https://github.com/femisowems/clipkeep/releases"><img src="https://img.shields.io/github/downloads/femisowems/clipkeep/total" alt="Downloads"></a>
   <a href="https://github.com/femisowems/clipkeep/blob/main/LICENSE"><img src="https://img.shields.io/github/license/femisowems/clipkeep" alt="License"></a>
 </p>
@@ -24,7 +24,7 @@ copy never leaves your Mac.
 *(It keeps what you copy, for safekeeping.)*
 
 > 🚧 **Work in progress** — ClipKeep is under active development
-> (current release: **v2.27.0**). Features, behaviour and this README
+> (current release: **v2.28.0**). Features, behaviour and this README
 > may change between versions, and things may break.
 
 ---
@@ -185,10 +185,15 @@ it as described below.
 
 ▶ [Watch the same walkthrough as a video with narration (1:42)](https://github.com/user-attachments/assets/a2e6c924-8250-4ac5-8b7b-904a82f902b3)
 
-1. Download the latest `ClipKeep-app-vX.Y.Z.zip` from the
+1. Download the latest `ClipKeep-X.Y.Z.dmg` from the
    [releases page](https://github.com/femisowems/clipkeep/releases)
-   and unzip it.
-2. Drag **ClipKeep.app** into your Applications folder and open it.
+   and open it. (A `ClipKeep-app-vX.Y.Z.zip` is published alongside
+   it — that's the asset the in-app updater uses.)
+2. Drag **ClipKeep.app** onto the **Applications** folder in the
+   installer window, then open ClipKeep from Applications. The
+   installer also includes **Uninstall ClipKeep.command**, which
+   removes the app and its preferences and asks before touching
+   your clips.
    The app is ad-hoc signed (not notarized), so on first launch
    macOS will block it — right-click the app and choose **Open**,
    then **Open** again in the dialog. You only do this once.
