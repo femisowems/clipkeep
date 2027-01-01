@@ -54,3 +54,11 @@ jobs:
           name: ClipKeep-app
           path: ClipKeep.zip
           if-no-files-found: error
+
+      - name: Build DMG installer (Lagoon Light)
+        run: bash packaging/make-dmg.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ClipKeep-dmg
+          path: ClipKeep-*.dmg
+          if-no-files-found: error
