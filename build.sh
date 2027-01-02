@@ -66,8 +66,10 @@ if [ -f AppIcon.icns ]; then
     cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-# Ad-hoc signature so Gatekeeper treats it as a local build.
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+# Ad-hoc signature so Gatekeeper treats it as a local build. Fail loud:
+# a silently unsigned app must never ship (audit follow-up).
+codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "Built $APP — drag it into Applications and double-click to run."
 echo "First launch: if macOS blocks it, right-click the app and choose Open."
