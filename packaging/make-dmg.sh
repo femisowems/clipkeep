@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the designed ClipKeep DMG (Lagoon Light) from an already-built
 # ClipKeep.app in the repo root. macOS only (hdiutil + Finder layout).
-# Usage: bash packaging/make-dmg.sh [version]   e.g. bash packaging/make-dmg.sh 2.28.0
+# Usage: bash packaging/make-dmg.sh [version]   e.g. bash packaging/make-dmg.sh 2.28.1
 # Produces: ClipKeep-<version>.dmg  (zip asset for the in-app updater is separate)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,8 +16,8 @@ mkdir -p "$STAGE/.background"
 echo "Packaging $DMG (volume: $VOLNAME)"
 cp -R ClipKeep.app "$STAGE/ClipKeep.app"
 ln -s /Applications "$STAGE/Applications"
-cp "packaging/Uninstall ClipKeep.command" "$STAGE/Uninstall ClipKeep.command"
-chmod +x "$STAGE/Uninstall ClipKeep.command"
+# Signed uninstaller app (native dialogs; no Terminal/.command friction).
+bash packaging/make-uninstaller.sh "$VERSION" "$STAGE"
 swift packaging/make-background.swift "$STAGE/.background/background.png" "v${VERSION}"
 if [ -f AppIcon.icns ]; then
   cp AppIcon.icns "$STAGE/.VolumeIcon.icns"
@@ -45,7 +45,7 @@ tell application "Finder"
     set background picture of viewOptions to file ".background:background.png"
     set position of item "ClipKeep.app" of container window to {165, 275}
     set position of item "Applications" of container window to {495, 275}
-    set position of item "Uninstall ClipKeep.command" of container window to {330, 425}
+    set position of item "Uninstall ClipKeep.app" of container window to {330, 425}
     update without registering applications
     delay 2
     close
